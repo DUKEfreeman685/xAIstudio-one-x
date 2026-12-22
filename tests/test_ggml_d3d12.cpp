@@ -1076,7 +1076,7 @@ TEST_CASE("ggml_d3d12: ROPE rules") {
     t.pos_type = GGML_TYPE_F32;
     CHECK_FALSE(d3d12_rope_supported(t));
     t = d;
-    t.has_freq_factors = true;
+    t.has_freq_factors = true; // of a shape the table cannot use
     CHECK_FALSE(d3d12_rope_supported(t));
     t = d;
     t.mode = 8; // MROPE
