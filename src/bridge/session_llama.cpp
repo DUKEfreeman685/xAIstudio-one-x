@@ -73,6 +73,9 @@ llama_context_params make_context_params(int n_ctx, int n_threads, int n_batch, 
     if (n_ubatch > 0)
         cparams.n_ubatch = static_cast<uint32_t>(n_ubatch);
     apply_gguf_gpu_context(gpu_layers, cparams, gguf_gpu_outputs_max(for_embedding, prompt_lookup));
+    // A hybrid cache can drop a rejected guess only from its own snapshots.
+    if (prompt_lookup && !for_embedding && ggml_d3d12_full_graph())
+        cparams.n_rs_seq = static_cast<uint32_t>(gguf_spec_k());
     if (for_embedding) {
         // Non-causal embedding graphs cannot split a sequence into physical
         // micro-batches (llama.cpp asserts instead of failing).
@@ -729,7 +732,10 @@ class LlamaSession final : public Session {
             wd.prefill_done(n_prefilled, res.t_p_eval_ms);
         }
         if (m_gpu_layers > 0 && ggml_d3d12_take_stats(&gpu_phase))
+        {
             res.d3d12_prefill = D3d12PhaseTotals{gpu_phase.dispatches, gpu_phase.submissions};
+            log_output(format_d3d12_phase("prefill", gpu_phase));
+        }
         res.n_p_eval = n_prefilled;
         res.n_prompt = static_cast<int>(tokens.size());
 
@@ -803,6 +809,7 @@ class LlamaSession final : public Session {
         DecodeLoopParams dlp;
         dlp.ctx = ctx;
         dlp.sampler = sampler_chain;
+        dlp.sample_keep = sampler_keep(m_sampler_cfg);
         dlp.vocab = vocab;
         dlp.n_predict = n_predict_eff;
         dlp.stop_sequences = &gp.stop_sequences;
@@ -814,6 +821,8 @@ class LlamaSession final : public Session {
         dlp.decode_start = t_decode0;
         // W2: seed + live history is m_kv_tokens (prefill already recorded above).
         dlp.prompt_lookup = m_prompt_lookup;
+        dlp.spec_k = gguf_spec_k();
+        dlp.spec_n_gram = gguf_spec_ngram();
         dlp.token_history = &m_kv_tokens;
         dlp.watchdog = &wd;
         // #680: the reasoning budget, armed inside the block when the prompt
@@ -830,7 +839,10 @@ class LlamaSession final : public Session {
         wd.enter_decode(n_predict_eff);
         DecodeLoopResult dlr = decode_loop(dlp, res.output_text);
         if (m_gpu_layers > 0 && ggml_d3d12_take_stats(&gpu_phase))
+        {
             res.d3d12_decode = D3d12PhaseTotals{gpu_phase.dispatches, gpu_phase.submissions};
+            log_output(format_d3d12_phase("decode", gpu_phase));
+        }
         const int n_generated = dlr.n_generated;
 
         res.t_eval_ms =
@@ -1487,7 +1499,7 @@ std::optional<LlamaLoadPlan> plan_llama_load(const SessionParams& sp, std::strin
                    " capped at the model's trained context " + std::to_string(plan.n_ctx) + "\n");
     plan.chat_cparams =
         make_context_params(plan.n_ctx, plan.n_threads, sp.n_batch, sp.n_ubatch, plan.gpu_layers,
-                            sp.kv_q8, sp.prompt_lookup, /*for_embedding=*/false);
+                            sp.kv_q8, gguf_prompt_lookup(sp.prompt_lookup), /*for_embedding=*/false);
     return plan;
 }
 
@@ -1569,7 +1581,7 @@ std::unique_ptr<Session> create_llama(const SessionParams& sp, std::string* err)
     log_output("[xllama] Session: GGUF model loaded via llama.cpp (persistent)\n");
     return std::make_unique<LlamaSession>(LlamaModelPtr(raw_model), std::move(adapter),
                                           sp.lora_scale, n_ctx, n_threads, sp.n_batch, sp.n_ubatch,
-                                          sp.kv_q8, sp.prompt_lookup, sp.prefix_snapshots,
+                                          sp.kv_q8, gguf_prompt_lookup(sp.prompt_lookup), sp.prefix_snapshots,
                                           gpu_layers, abs_path, mparams);
 }
 } // namespace detail
