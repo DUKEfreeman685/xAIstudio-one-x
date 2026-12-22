@@ -412,7 +412,7 @@ winrt::fire_and_forget MainPageController::PrepareStudioModels() {
         struct Job { const ::xllama::ManifestEntry* entry; uint64_t bytes; };
         std::vector<Job> jobs;
         uint64_t total = 0;
-        for (const auto* id : {kStudioDefaultChat, kStudioDefaultImage, kStudioDefaultAudio}) {
+        for (const auto* id : {kStudioDefaultChat, kStudioDefaultAudio}) {
             const auto* entry = ::xllama::FindManifestEntry(catalogue, id);
             if (!entry || entry->files.empty() || entry->hf_base_url.empty())
                 throw std::runtime_error("Starter model missing from catalogue");

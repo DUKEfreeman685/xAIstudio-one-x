@@ -73,6 +73,16 @@ uint xld16(uint a) {
 
 // Packed signed int8 dot products (SM 6.4). Weight lanes (nibbles 0..15, Q6_K
 // values 0..63) are valid non-negative int8.
+#ifdef XLLAMA_SM51
+// Xbox One X: shader model 5.1 has no dot4add_i8packed; same signed int8 sum by hand.
+int4 unpack_i8(uint v) {
+    return asint(uint4(v << 24, v << 16, v << 8, v)) >> 24;
+}
+int dot4add_i8packed(uint a, uint b, int acc) {
+    return acc + dot(unpack_i8(a), unpack_i8(b));
+}
+#endif
+
 int dot4(uint a, uint b) {
     return dot4add_i8packed(a, b, 0);
 }

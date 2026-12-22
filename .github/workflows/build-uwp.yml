@@ -18,6 +18,18 @@ jobs:
         with:
           submodules: false
           fetch-depth: 2
+      - name: Compile cs_5_1 shaders and compare them with the originals
+        shell: pwsh
+        run: |
+          python scripts/build-sm51-shaders.py build-sm51/sm51
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake -S tests/windows/sm51-parity -B build-sm51/test -G "Visual Studio 17 2022" -A x64 "-DSM51_DIR=$($PWD.Path.Replace('\','/'))/build-sm51"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build build-sm51/test --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./build-sm51/test/Release/sm51-parity.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Copy-Item build-sm51/sm51/*.h shaders/generated/ -Force
       - uses: ./.github/actions/build-uwp-package
         with:
           variant: unified

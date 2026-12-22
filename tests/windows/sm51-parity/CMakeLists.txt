@@ -1,0 +1,8 @@
+cmake_minimum_required(VERSION 3.22)
+project(sm51_parity LANGUAGES CXX)
+set(root "${CMAKE_CURRENT_LIST_DIR}/../../..")
+add_executable(sm51-parity parity.cpp)
+target_compile_features(sm51-parity PRIVATE cxx_std_17)
+target_compile_definitions(sm51-parity PRIVATE NOMINMAX)
+target_include_directories(sm51-parity PRIVATE "${root}/shaders" "${SM51_DIR}")
+target_link_libraries(sm51-parity PRIVATE d3d12 dxgi)

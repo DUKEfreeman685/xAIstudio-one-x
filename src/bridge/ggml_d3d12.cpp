@@ -1129,10 +1129,13 @@ bool init_gpu(Gpu& g) {
         err = "adapter is not cache-coherent UMA";
         return false;
     }
-    // Every kernel is cs_6_4 (dot4add_i8packed): decline before any PSO work.
-    err = d3d12_shader_model_decline_reason(g.shader_model);
-    if (!err.empty())
+    // One X build: the kernels are recompiled to cs_5_1 (build-sm51-shaders.py).
+    if (!g.shader_model.known || g.shader_model.highest < kD3d12ShaderModel5_1) {
+        err = "adapter shader model is below 5.1";
         return false;
+    }
+    log_output("[xllama] d3d12: adapter shader model " +
+               d3d12_shader_model_text(g.shader_model.highest) + ", cs_5_1 kernels\n");
     if (stop_after(g, D3d12InitStage::device))
         return false;
     const bool creates_queue = !g.queue;
