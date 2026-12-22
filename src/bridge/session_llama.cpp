@@ -729,7 +729,10 @@ class LlamaSession final : public Session {
             wd.prefill_done(n_prefilled, res.t_p_eval_ms);
         }
         if (m_gpu_layers > 0 && ggml_d3d12_take_stats(&gpu_phase))
+        {
             res.d3d12_prefill = D3d12PhaseTotals{gpu_phase.dispatches, gpu_phase.submissions};
+            log_output(format_d3d12_phase("prefill", gpu_phase));
+        }
         res.n_p_eval = n_prefilled;
         res.n_prompt = static_cast<int>(tokens.size());
 
@@ -830,7 +833,10 @@ class LlamaSession final : public Session {
         wd.enter_decode(n_predict_eff);
         DecodeLoopResult dlr = decode_loop(dlp, res.output_text);
         if (m_gpu_layers > 0 && ggml_d3d12_take_stats(&gpu_phase))
+        {
             res.d3d12_decode = D3d12PhaseTotals{gpu_phase.dispatches, gpu_phase.submissions};
+            log_output(format_d3d12_phase("decode", gpu_phase));
+        }
         const int n_generated = dlr.n_generated;
 
         res.t_eval_ms =
