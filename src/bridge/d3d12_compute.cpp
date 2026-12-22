@@ -8,6 +8,8 @@
     #include <cstdio>
 
     #include "xllama/d3d12_dyn.h"
+    #include "xllama/local_knob.h"
+    #include "xllama/platform.h"
 
 namespace xllama {
 namespace d3d12c {
@@ -94,6 +96,39 @@ ComPtr<ID3D12Resource> create_buffer(ID3D12Device* device, UINT64 bytes, D3D12_H
                                      const char* name, std::string* err) {
     D3D12_HEAP_PROPERTIES hp = {};
     hp.Type = heap;
+    // d3d12-heap.txt: how GPU-only memory is allocated (measured on the console).
+    // 0 committed default heap, 1 write-combined custom heap, 2 placed in a heap
+    // aligned to 4 MB, 3 the same in a buffers-only heap.
+    static const int mode = read_local_int("d3d12-heap.txt", 0);
+    if (heap == D3D12_HEAP_TYPE_DEFAULT && mode == 1) {
+        hp.Type = D3D12_HEAP_TYPE_CUSTOM;
+        hp.CPUPageProperty = D3D12_CPU_PAGE_PROPERTY_WRITE_COMBINE;
+        hp.MemoryPoolPreference = D3D12_MEMORY_POOL_L0;
+    } else if (heap == D3D12_HEAP_TYPE_DEFAULT && mode >= 2) {
+        D3D12_HEAP_DESC hd = {};
+        hd.Alignment = D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT;
+        hd.SizeInBytes = (bytes + hd.Alignment - 1) & ~(hd.Alignment - 1);
+        hd.Properties = hp;
+        hd.Flags = D3D12_HEAP_FLAG_ALLOW_ALL_BUFFERS_AND_TEXTURES;
+        if (mode == 3)
+            hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
+        D3D12_RESOURCE_DESC rd = {};
+        rd.Dimension = D3D12_RESOURCE_DIMENSION_BUFFER;
+        rd.Width = bytes;
+        rd.Height = rd.DepthOrArraySize = rd.MipLevels = 1;
+        rd.SampleDesc.Count = 1;
+        rd.Layout = D3D12_TEXTURE_LAYOUT_ROW_MAJOR;
+        rd.Flags = flags;
+        ComPtr<ID3D12Heap> h;
+        ComPtr<ID3D12Resource> res; // keeps the heap alive
+        if (SUCCEEDED(device->CreateHeap(&hd, IID_PPV_ARGS(&h))) &&
+            SUCCEEDED(device->CreatePlacedResource(h.Get(), 0, &rd, state, nullptr,
+                                                   IID_PPV_ARGS(&res)))) {
+            log_output("[xllama] d3d12: placed heap for " + std::string(name ? name : "?") + "\n");
+            return res;
+        }
+        log_output("[xllama] d3d12: placed heap refused, using a committed one\n");
+    }
     return create_buffer_props(device, bytes, hp, flags, state, name, err);
 }
 
@@ -150,10 +185,10 @@ ComPtr<ID3D12RootSignature> create_gemv_root_sig(ID3D12Device* device, std::stri
 // is the four-parameter one every other kernel was built against.
 ComPtr<ID3D12RootSignature> create_backend_root_sig(ID3D12Device* device, bool with_rope,
                                                     std::string* err) {
-    D3D12_ROOT_PARAMETER p[5] = {};
+    D3D12_ROOT_PARAMETER p[7] = {};
     p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
     p[0].Constants.ShaderRegister = 0;
-    p[0].Constants.Num32BitValues = 8;
+    p[0].Constants.Num32BitValues = 16;
     p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; // t0 weights
     p[1].Descriptor.ShaderRegister = 0;
     p[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; // u0 output
@@ -162,10 +197,14 @@ ComPtr<ID3D12RootSignature> create_backend_root_sig(ID3D12Device* device, bool w
     p[3].Descriptor.ShaderRegister = 1;
     p[4].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; // u2 ROPE cos/sin table
     p[4].Descriptor.ShaderRegister = 2;
+    p[5].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; // u3 V cache
+    p[5].Descriptor.ShaderRegister = 3;
+    p[6].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; // u4 attention mask
+    p[6].Descriptor.ShaderRegister = 4;
     for (auto& q : p)
         q.ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
     D3D12_ROOT_SIGNATURE_DESC desc = {};
-    desc.NumParameters = with_rope ? 5 : 4;
+    desc.NumParameters = with_rope ? 7 : 4;
     desc.pParameters = p;
     auto serialize = d3d12_dyn::SerializeRootSignature();
     if (!serialize) {
@@ -209,7 +248,18 @@ bool CommandContext::init_queue(std::string* err, HRESULT* queue_hr) {
     if (!queue) {
         D3D12_COMMAND_QUEUE_DESC desc = {};
         desc.Type = D3D12_COMMAND_LIST_TYPE_DIRECT;
-        const HRESULT hr = device->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue));
+        // High priority: the system interrupts a normal queue for ~175 ms every
+        // 5 s of steady work on the One X. d3d12-queue-high.txt = 0 for normal.
+        HRESULT hr = E_FAIL;
+        if (read_local_int("d3d12-queue-high.txt", 1) != 0) {
+            desc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_HIGH;
+            hr = device->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue));
+        }
+        if (FAILED(hr)) {
+            desc.Priority = D3D12_COMMAND_QUEUE_PRIORITY_NORMAL;
+            hr = device->CreateCommandQueue(&desc, IID_PPV_ARGS(&queue));
+        }
+        log_output("[xllama] d3d12: queue priority " + std::to_string(desc.Priority) + "\n");
         if (queue_hr)
             *queue_hr = hr;
         if (FAILED(hr)) {
