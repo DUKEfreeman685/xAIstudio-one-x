@@ -185,6 +185,10 @@ struct Gpu {
     unsigned char* readback_ptr = readback_store.bytes.data();
     unsigned char* staging_ptr = staging_store.bytes.data();
     std::mutex mu;
+    struct Mirror {
+        const void* res = nullptr;
+        std::uint64_t off = 0, size = 0;
+    } mirror;
 };
 Gpu* current;
 
