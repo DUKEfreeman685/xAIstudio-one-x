@@ -474,6 +474,8 @@ bool ggml_d3d12_register();
 // True once a failed or timed-out submission has switched the backend off for
 // the process. Never creates the device; false on non-Windows.
 bool ggml_d3d12_disabled();
+// Attention, KV cache and conv state run on the GPU too (Xbox One X kernels).
+bool ggml_d3d12_full_graph();
 
 // --- Console selftest (d3d12be.flag) ---
 

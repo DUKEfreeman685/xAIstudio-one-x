@@ -200,7 +200,7 @@ inline uint32_t gguf_gpu_outputs_max(bool embeddings, bool prompt_lookup) {
 inline void apply_gguf_gpu_context(int applied_layers, llama_context_params& cparams,
                                    uint32_t outputs_max) {
     if (applied_layers > 0) {
-        cparams.offload_kqv = false;
+        cparams.offload_kqv = ggml_d3d12_full_graph();
         if (cparams.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO)
             cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
         if (outputs_max > 0)
