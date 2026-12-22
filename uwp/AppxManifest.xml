@@ -5,7 +5,8 @@
   xmlns:uap="http://schemas.microsoft.com/appx/manifest/uap/windows10"
   xmlns:uap3="http://schemas.microsoft.com/appx/manifest/uap/windows10/3"
   xmlns:xbox="http://schemas.microsoft.com/appx/manifest/xbox/windows10"
-  IgnorableNamespaces="mp uap uap3 xbox">
+  xmlns:rescap="http://schemas.microsoft.com/appx/manifest/foundation/windows10/restrictedcapabilities"
+  IgnorableNamespaces="mp uap uap3 xbox rescap">
 
   <!-- Version: Major.Minor.Build is the semantic version (bump manually per
        release). The Revision (the trailing .0) is stamped
@@ -69,6 +70,8 @@
     <!-- removableStorage: required to enumerate KnownFolders.RemovableDevices
          for USB model loading (Exp 3 fallback path). -->
     <uap:Capability Name="removableStorage" />
+    <!-- Exclusive CPU cores and memory while in the foreground (Developer Mode only, not Store) -->
+    <rescap:Capability Name="expandedResources" />
     <!-- microphone: Phase 16 WS-F (card H16.6). Declared so run_mic_probe can
          find out whether GameOS grants audio capture at all — a console with no
          text input is the strongest case in the repo for speech, and the answer

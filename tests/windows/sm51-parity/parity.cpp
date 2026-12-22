@@ -64,12 +64,12 @@ static ComPtr<ID3D12Resource> buffer(const void* data, size_t bytes) {
     ComPtr<ID3D12Resource> r; CHECK(dev->CreateCommittedResource(&hp, D3D12_HEAP_FLAG_NONE, &rd, D3D12_RESOURCE_STATE_COMMON, nullptr, IID_PPV_ARGS(&r)));
     void* p; CHECK(r->Map(0, nullptr, &p)); std::memset(p, 0, rd.Width); if (data) std::memcpy(p, data, bytes); r->Unmap(0, nullptr); return r;
 }
-static std::vector<float> run(const void* code, size_t size, const uint32_t (&k)[8], ID3D12Resource* w, ID3D12Resource* x, size_t ny, UINT gx, UINT gy) {
+static std::vector<float> run(const char* side, const void* code, size_t size, const uint32_t (&k)[8], ID3D12Resource* w, ID3D12Resource* x, size_t ny, UINT gx, UINT gy) {
     D3D12_ROOT_PARAMETER p[4] = {}; p[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS; p[0].Constants.Num32BitValues = 8;
     p[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_SRV; p[2].ParameterType = p[3].ParameterType = D3D12_ROOT_PARAMETER_TYPE_UAV; p[3].Descriptor.ShaderRegister = 1;
     D3D12_ROOT_SIGNATURE_DESC sd = {4, p, 0, nullptr, D3D12_ROOT_SIGNATURE_FLAG_NONE}; ComPtr<ID3DBlob> sig, e; CHECK(D3D12SerializeRootSignature(&sd, D3D_ROOT_SIGNATURE_VERSION_1, &sig, &e));
     ComPtr<ID3D12RootSignature> rs; CHECK(dev->CreateRootSignature(0, sig->GetBufferPointer(), sig->GetBufferSize(), IID_PPV_ARGS(&rs)));
-    D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {}; pd.pRootSignature = rs.Get(); pd.CS = {code, size}; ComPtr<ID3D12PipelineState> pso; CHECK(dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(&pso)));
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {}; pd.pRootSignature = rs.Get(); pd.CS = {code, size}; ComPtr<ID3D12PipelineState> pso; { HRESULT h_ = dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(&pso)); if (FAILED(h_)) { std::printf("  pipeline %s 0x%08lx\n", side, (unsigned long)h_); return {}; } }
     D3D12_COMMAND_QUEUE_DESC qd = {}; ComPtr<ID3D12CommandQueue> q; CHECK(dev->CreateCommandQueue(&qd, IID_PPV_ARGS(&q)));
     ComPtr<ID3D12CommandAllocator> al; CHECK(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&al))); ComPtr<ID3D12GraphicsCommandList> cl; CHECK(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, al.Get(), pso.Get(), IID_PPV_ARGS(&cl)));
     auto y = buffer(nullptr, ny * 4); cl->SetComputeRootSignature(rs.Get()); cl->SetComputeRoot32BitConstants(0, 8, k, 0);
@@ -80,6 +80,8 @@ static std::vector<float> run(const void* code, size_t size, const uint32_t (&k)
 }
 int main() {
     ComPtr<IDXGIFactory4> fac; ComPtr<IDXGIAdapter1> ad; CHECK(CreateDXGIFactory1(IID_PPV_ARGS(&fac))); CHECK(fac->EnumWarpAdapter(IID_PPV_ARGS(&ad))); CHECK(D3D12CreateDevice(ad.Get(), D3D_FEATURE_LEVEL_11_0, IID_PPV_ARGS(&dev)));
+    std::setvbuf(stdout, nullptr, _IONBF, 0);
+    for (unsigned m : {0x66u, 0x65u, 0x64u, 0x62u, 0x60u, 0x51u}) { D3D12_FEATURE_DATA_SHADER_MODEL sm = {D3D_SHADER_MODEL(m)}; if (SUCCEEDED(dev->CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, &sm, sizeof sm))) { std::printf("INFO WARP shader model %x (asked %x)\n", unsigned(sm.HighestShaderModel), m); break; } }
     const Case cases[] = {
     {"mmv_q4_0 t64", dxil::kGgmlD3d12MmvQ40T64Dxil, dxil::kGgmlD3d12MmvQ40T64DxilSize, dxbc::kGgmlD3d12MmvQ40T64Dxil, dxbc::kGgmlD3d12MmvQ40T64DxilSize, 18, 8, {0}, true, 1, false},
     {"mmv_q4_0 t128", dxil::kGgmlD3d12MmvQ40T128Dxil, dxil::kGgmlD3d12MmvQ40T128DxilSize, dxbc::kGgmlD3d12MmvQ40T128Dxil, dxbc::kGgmlD3d12MmvQ40T128DxilSize, 18, 8, {0}, true, 1, false},
@@ -113,7 +115,27 @@ int main() {
         const uint32_t ys = c.get_rows ? chunks * 256 : rows; const uint32_t k[8] = {rows, chunks * 256, chunks, wrow, xs, ys, cols, 0};
         auto wb = buffer(w.data(), w.size()), xb = buffer(x.data(), x.size());
         const UINT gx = c.get_rows ? chunks : (rows + 3) / 4, gy = (cols + c.cols_per_group - 1) / c.cols_per_group;
-        auto a = run(c.a, c.an, k, wb.Get(), xb.Get(), size_t(ys) * cols, gx, gy), b = run(c.b, c.bn, k, wb.Get(), xb.Get(), size_t(ys) * cols, gx, gy);
+        auto a = run("original cs_6_4", c.a, c.an, k, wb.Get(), xb.Get(), size_t(ys) * cols, gx, gy), b = run("rebuilt cs_5_1", c.b, c.bn, k, wb.Get(), xb.Get(), size_t(ys) * cols, gx, gy);
+        if (a.empty() || b.empty()) { ++bad; std::printf("FAIL %s: no pipeline\n", c.name); continue; }
+        if (std::strncmp(c.name, "mmv_q4_k t", 10) == 0) { // processor reference: ggml_vec_dot_q4_K_q8_K, scalar
+            auto half = [](uint16_t h) { return double(h & 0x8000 ? -1 : 1) * std::ldexp(1.0 + (h & 1023) / 1024.0, ((h >> 10) & 31) - 15); };
+            double ea = 0, eb = 0;
+            for (unsigned col = 0; col < cols; ++col) for (unsigned r = 0; r < rows; ++r) {
+                double sum = 0;
+                for (unsigned ch = 0; ch < chunks; ++ch) {
+                    const uint8_t* B = &w[size_t(r) * wrow + ch * 144]; const uint8_t* A = &x[size_t(col) * xs + ch * 292]; const int8_t* q = reinterpret_cast<const int8_t*>(A + 4);
+                    uint16_t h0, h1; std::memcpy(&h0, B, 2); std::memcpy(&h1, B + 2, 2); float dy; std::memcpy(&dy, A, 4); int64_t p1 = 0, p2 = 0;
+                    for (unsigned j = 0; j < 8; ++j) {
+                        const uint8_t* S = B + 4; unsigned sc, mn;
+                        if (j < 4) { sc = S[j] & 63; mn = S[j + 4] & 63; } else { sc = (S[j + 4] & 15) | ((S[j - 4] >> 6) << 4); mn = (S[j + 4] >> 4) | ((S[j] >> 6) << 4); }
+                        for (unsigned i = 0; i < 32; ++i) { const uint8_t v = B[16 + (j / 2) * 32 + i]; const int n = (j & 1) ? v >> 4 : v & 15; p1 += int64_t(sc) * n * q[j * 32 + i]; p2 += int64_t(mn) * q[j * 32 + i]; }
+                    }
+                    sum += half(h0) * dy * double(p1) - half(h1) * dy * double(p2);
+                }
+                ea = std::fmax(ea, std::fabs(sum - a[col * ys + r])); eb = std::fmax(eb, std::fabs(sum - b[col * ys + r]));
+            }
+            std::printf("REF %s chunks=%u error: original=%.3g rebuilt=%.3g\n", c.name, chunks, ea, eb);
+        }
         double peak = 0, diff = 0; size_t nonzero = 0; bool finite = true;
         for (size_t i = 0; i < a.size(); ++i) { finite = finite && std::isfinite(a[i]) && std::isfinite(b[i]); peak = std::fmax(peak, std::fabs(a[i])); diff = std::fmax(diff, std::fabs(double(a[i]) - b[i])); nonzero += a[i] != 0; }
         const bool ok = finite && nonzero > a.size() / 2 && diff <= peak * 2e-6; bad += !ok;
