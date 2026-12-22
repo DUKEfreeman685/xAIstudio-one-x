@@ -24,7 +24,7 @@ jobs:
           patched: "true"
           store_sku: "false"
           artifact: xAI-Studio-Xbox
-          build_revision: ${{ github.run_number }}
+          build_revision: "1${{ github.run_number }}00"
 
   publish-v1:
     name: Publish v1.0.0
