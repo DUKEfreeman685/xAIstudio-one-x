@@ -6,6 +6,7 @@
 
 #include "llama.h"
 #include "llama_transfer.h"
+#include "top_logits.h"
 #include "xllama/chat_prompt.h" // apply_stop_sequences
 #include "xllama/inference_params.h"
 #include "xllama/inference_progress.h" // prefill/decode progress + stall watchdog
@@ -116,6 +117,9 @@ inline bool prefill_chunked(llama_context* ctx, const llama_token* tokens, int n
 struct DecodeLoopParams {
     llama_context* ctx = nullptr;
     llama_sampler* sampler = nullptr;
+    // sampler_keep() of the chain's settings: only that many of the highest logits
+    // are offered to it. 0 = the whole vocabulary.
+    int sample_keep = 0;
     const llama_vocab* vocab = nullptr;
     int n_predict = 0;
     const std::vector<std::string>* stop_sequences = nullptr;
@@ -345,6 +349,38 @@ inline bool emit_token(const DecodeLoopParams& p, llama_token token, std::string
     return p.stop_sequences && apply_stop_sequences(output_text, *p.stop_sequences, new_from);
 }
 
+// The chain's pick from the highest logits only, not accepted yet.
+// LLAMA_TOKEN_NULL: no usable bound, take the whole-vocabulary path.
+inline llama_token pick_from_top(const DecodeLoopParams& p, int32_t idx) {
+    if (p.sample_keep <= 0)
+        return LLAMA_TOKEN_NULL;
+    const float* logits = llama_get_logits_ith(p.ctx, idx);
+    if (!logits)
+        return LLAMA_TOKEN_NULL;
+    thread_local std::vector<std::int32_t> ids;
+    thread_local std::vector<llama_token_data> cur;
+    top_logits(logits, llama_vocab_n_tokens(p.vocab), p.sample_keep, ids);
+    if (ids.empty())
+        return LLAMA_TOKEN_NULL;
+    cur.clear();
+    for (const std::int32_t id : ids)
+        cur.push_back(llama_token_data{id, logits[id], 0.0f});
+    llama_token_data_array all{cur.data(), cur.size(), -1, false};
+    llama_sampler_apply(p.sampler, &all);
+    if (all.selected < 0 || static_cast<size_t>(all.selected) >= all.size)
+        return LLAMA_TOKEN_NULL;
+    return all.data[all.selected].id;
+}
+
+// llama_sampler_sample, through pick_from_top when it can be used.
+inline llama_token sample_token(const DecodeLoopParams& p, int32_t idx) {
+    const llama_token id = pick_from_top(p, idx);
+    if (id == LLAMA_TOKEN_NULL)
+        return llama_sampler_sample(p.sampler, p.ctx, idx);
+    llama_sampler_accept(p.sampler, id);
+    return id;
+}
+
 // One token through the chain, checked against the grammar the way llama-server
 // samples (common/sampling.cpp): the chain picks, the grammar checks only that
 // token, and only a rejection pays a grammar pass over the whole vocabulary.
@@ -353,15 +389,20 @@ inline bool emit_token(const DecodeLoopParams& p, llama_token token, std::string
 inline llama_token sample_with_grammar(const DecodeLoopParams& p) {
     const float* logits = llama_get_logits_ith(p.ctx, -1);
     const int n_vocab = llama_vocab_n_tokens(p.vocab);
-    std::vector<llama_token_data> cur(static_cast<size_t>(n_vocab));
+    std::vector<llama_token_data> cur;
     auto fill = [&] {
+        cur.resize(static_cast<size_t>(n_vocab));
         for (llama_token i = 0; i < n_vocab; ++i)
             cur[static_cast<size_t>(i)] = llama_token_data{i, logits[i], 0.0f};
         return llama_token_data_array{cur.data(), cur.size(), -1, false};
     };
-    llama_token_data_array all = fill();
-    llama_sampler_apply(p.sampler, &all);
-    llama_token id = all.data[all.selected].id;
+    llama_token_data_array all{};
+    llama_token id = pick_from_top(p, -1);
+    if (id == LLAMA_TOKEN_NULL) {
+        all = fill();
+        llama_sampler_apply(p.sampler, &all);
+        id = all.data[all.selected].id;
+    }
 
     llama_token_data one_data{id, 1.0f, 0.0f};
     llama_token_data_array one{&one_data, 1, -1, false};
@@ -550,7 +591,7 @@ inline DecodeLoopResult decode_loop(const DecodeLoopParams& p, std::string& outp
             continue;
         }
         llama_token token =
-            p.grammar ? detail::sample_with_grammar(p) : llama_sampler_sample(p.sampler, p.ctx, -1);
+            p.grammar ? detail::sample_with_grammar(p) : detail::sample_token(p, -1);
         if (detail::stops_at_eog(p, token)) {
             out.termination = DecodeTermination::EndOfGeneration;
             log_output("[xllama] EOG after " + std::to_string(out.n_generated) + " tokens\n");
@@ -587,7 +628,7 @@ inline DecodeLoopResult decode_loop(const DecodeLoopParams& p, std::string& outp
         // Verify draft[0] against the logits we already have after the lead
         // (same sample classic would take next). If it disagrees, that sample
         // *is* the true next token — classic_step it and skip the batch.
-        const llama_token first = llama_sampler_sample(p.sampler, p.ctx, -1);
+        const llama_token first = detail::sample_token(p, -1);
         if (detail::stops_at_eog(p, first)) {
             out.termination = DecodeTermination::EndOfGeneration;
             log_output("[xllama] EOG after " + std::to_string(out.n_generated) +
@@ -663,7 +704,7 @@ inline DecodeLoopResult decode_loop(const DecodeLoopParams& p, std::string& outp
             }
             // Logits after feed[i-1] (batch index i-1) predict feed[i].
             const llama_token cand =
-                llama_sampler_sample(p.sampler, p.ctx, static_cast<int32_t>(i - 1));
+                detail::sample_token(p, static_cast<int32_t>(i - 1));
             const llama_token drafted = feed[i];
             if (cand == drafted) {
                 ++out.n_accepted;
