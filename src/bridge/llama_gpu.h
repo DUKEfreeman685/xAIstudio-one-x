@@ -125,6 +125,20 @@ inline int gguf_context_length(const std::string& path) {
     return n;
 }
 
+inline std::string gguf_architecture(const std::string& path) {
+    gguf_init_params gp = {};
+    gp.no_alloc = true;
+    gguf_context* g = gguf_init_from_file(path.c_str(), gp);
+    if (!g)
+        return {};
+    const int64_t k = gguf_find_key(g, "general.architecture");
+    std::string arch;
+    if (k >= 0 && gguf_get_kv_type(g, k) == GGUF_TYPE_STRING)
+        arch = gguf_get_val_str(g, k);
+    gguf_free(g);
+    return arch;
+}
+
 // Sets mparams.devices / n_gpu_layers and returns the layers actually
 // offloaded: 0 when none were asked for or the device is unavailable, in
 // which case the model loads exactly as before (CPU, no GPU device listed).
@@ -148,6 +162,8 @@ inline int apply_gguf_gpu_layers(int requested, llama_model_params& mparams,
         log_output("[xllama] gguf gpu layers: no D3D12 device registered, using the CPU\n");
         return 0;
     }
+    // The architecture whose whole graph has been checked on the GPU.
+    ggml_d3d12_set_full_graph(gguf_architecture(model_path) == "lfm2");
     mparams.devices = d3d12;
     mparams.n_gpu_layers = requested;
     // D3D12_Host is also the device's host buft, so llama.cpp puts the CPU
@@ -200,7 +216,7 @@ inline uint32_t gguf_gpu_outputs_max(bool embeddings, bool prompt_lookup) {
 inline void apply_gguf_gpu_context(int applied_layers, llama_context_params& cparams,
                                    uint32_t outputs_max) {
     if (applied_layers > 0) {
-        cparams.offload_kqv = false;
+        cparams.offload_kqv = ggml_d3d12_full_graph();
         if (cparams.flash_attn_type == LLAMA_FLASH_ATTN_TYPE_AUTO)
             cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
         if (outputs_max > 0)
