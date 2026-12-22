@@ -136,6 +136,7 @@ template <class B> struct D3d12Transfer {
             g.bound_resources.clear();
             return false;
         }
+        g.mirror = {}; // the readback ring or the source may change now
         const auto t1 = clock::now();
         SubmittedList* lists[] = {g.cl.Get()};
         if (!g.submission.submit([&] { g.queue->ExecuteCommandLists(1, lists); })) {
@@ -308,15 +309,22 @@ template <class B> struct D3d12Transfer {
         std::lock_guard<std::mutex> lock(g.mu);
         auto* c = static_cast<BufCtx*>(b->context);
         const std::size_t src_off = tensor_offset(t) + off;
+        if (g.mirror.res == c->res.Get() && src_off >= g.mirror.off &&
+            src_off + size <= g.mirror.off + g.mirror.size) {
+            std::memcpy(data, g.readback_ptr + (src_off - g.mirror.off), size);
+            return;
+        }
         for (std::size_t done = 0; done < size;) {
             const std::size_t chunk = std::min<std::size_t>(size - done, B::kStagingBytes);
             const bool copied = run_now(
                 g,
                 [&](CommandList* cl) {
+                    retain_resource(g, c->res.Get());
                     cl->CopyBufferRegion(g.readback.Get(), 0, c->res.Get(), src_off + done, chunk);
                     return true;
                 },
-                nullptr, c->res.Get());
+                // Logits come through here for every token: keep the low-latency wait.
+                nullptr, size > (4u << 20) ? c->res.Get() : nullptr);
             if (!copied) {
                 ++ggml_transfer_failures;
                 return;
@@ -324,6 +332,28 @@ template <class B> struct D3d12Transfer {
             std::memcpy(static_cast<std::uint8_t*>(data) + done, g.readback_ptr, chunk);
             done += chunk;
         }
+    }
+
+    // The whole tensor (its byte span) into `out`. Caller holds g.mu, nothing in flight.
+    static bool read_locked(Gpu& g, const ggml_tensor* t, std::vector<std::uint8_t>& out) {
+        auto* c = static_cast<BufCtx*>(t->buffer->context);
+        const std::size_t size = ggml_nbytes(t), off = tensor_offset(t);
+        out.resize(size);
+        for (std::size_t done = 0; done < size;) {
+            const std::size_t chunk = std::min<std::size_t>(size - done, B::kStagingBytes);
+            const bool copied = run_now(
+                g,
+                [&](CommandList* cl) {
+                    cl->CopyBufferRegion(g.readback.Get(), 0, c->res.Get(), off + done, chunk);
+                    return true;
+                },
+                nullptr, c->res.Get());
+            if (!copied)
+                return false;
+            std::memcpy(out.data() + done, g.readback_ptr, chunk);
+            done += chunk;
+        }
+        return true;
     }
 
     // One dispatch: a MUL_MAT (u1 = its quantized input) or a GET_ROWS (u1 = its
@@ -337,6 +367,7 @@ template <class B> struct D3d12Transfer {
         std::size_t tab_off = 0; // ROPE: cos/sin table in g.xq
         int n_dims = 0;          // ROPE
         int mode = 0;            // ROPE
+        bool b_staged = false;   // second input at xq + tab_off
     };
 
     // The weight a dispatch reads: src[0] for MUL_MAT / GET_ROWS, the bias for ADD.
@@ -352,8 +383,10 @@ template <class B> struct D3d12Transfer {
         if (node->op != GGML_OP_ROPE)
             cl->SetComputeRootShaderResourceView(1, bind_tensor(g, dispatch_weight(node)));
         cl->SetComputeRootUnorderedAccessView(2, bind_tensor(g, node));
+        // A float32 matmul reads its activations (src[1]) in place.
+        const ggml_tensor* input = node->op == GGML_OP_MUL_MAT ? node->src[1] : node->src[0];
         cl->SetComputeRootUnorderedAccessView(3, op.staged ? xq + op.xq_off
-                                                           : bind_tensor(g, node->src[0]));
+                                                           : bind_tensor(g, input));
         if (node->op == GGML_OP_ROPE)
             cl->SetComputeRootUnorderedAccessView(4, xq + op.tab_off);
     }
