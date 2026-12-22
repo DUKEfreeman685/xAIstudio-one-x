@@ -39,7 +39,8 @@ ByteAddressBuffer W : register(t0);
 RWByteAddressBuffer X : register(u1);
 RWStructuredBuffer<float> Y : register(u0);
 
-groupshared float red[NUM_ROWS][NUM_THREADS];
+// Flat: fxc fails to compile the two-dimensional form (cs_5_1).
+groupshared float red[NUM_ROWS * NUM_THREADS];
 
 // Q4_0 (18 B) and Q6_K (210 B) blocks sit on 2-byte boundaries. ByteAddressBuffer
 // loads need 4-byte alignment, so read the aligned dwords and shift.
@@ -94,17 +95,17 @@ int sum4(uint b) {
 void reduce_store(float acc[NUM_ROWS], uint tid, uint row0, uint col) {
     [unroll]
     for (uint r = 0; r < NUM_ROWS; ++r)
-        red[r][tid] = acc[r];
+        red[r * NUM_THREADS + tid] = acc[r];
     GroupMemoryBarrierWithGroupSync();
     [unroll]
     for (uint stride = NUM_THREADS / 2u; stride > 0u; stride >>= 1u) {
         if (tid < stride) {
             [unroll]
             for (uint r = 0; r < NUM_ROWS; ++r)
-                red[r][tid] += red[r][tid + stride];
+                red[r * NUM_THREADS + tid] += red[r * NUM_THREADS + tid + stride];
         }
         GroupMemoryBarrierWithGroupSync();
     }
     if (tid < NUM_ROWS && row0 + tid < n)
-        Y[col * y_stride + row0 + tid] = red[tid][0];
+        Y[col * y_stride + row0 + tid] = red[tid * NUM_THREADS];
 }
