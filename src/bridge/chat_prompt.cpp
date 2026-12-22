@@ -375,6 +375,11 @@ ChatFormat chat_format_for(const std::string& model_id, bool thinking) {
         const bool minicpm5 = model_is_minicpm5(model_id);
         if (!thinking && (minicpm5 || model_is_qwen3(model_id))) {
             f.gen_suffix = empty_think_block() + "\n\n";
+        } else if (to_lower(model_basename(model_id)).find("lfm3") != std::string::npos) {
+            // LFM3 (chat_template.jinja): the prompt opens the reasoning block,
+            // or closes an empty one when thinking is off.
+            f.gen_suffix = thinking ? "<think>" : "<think></think>";
+            f.reasoning_opened = thinking;
         } else if (thinking && (minicpm5 || model_is_qwen35(model_id))) {
             f.gen_suffix = std::string(kThinkOpen) + "\n";
             f.reasoning_opened = true;

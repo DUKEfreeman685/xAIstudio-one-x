@@ -14,6 +14,9 @@
 // guard). Sockets + Json are the WinRT namespaces pch.h does not already pull in.
 #include "pch.h"
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <winrt/Windows.ApplicationModel.h>
 #include <winrt/Windows.Data.Json.h>
 #include <winrt/Windows.Networking.Sockets.h>
@@ -550,6 +553,11 @@ class ChatStream {
         opening.role = true;
         opening.content = ChatReplyMessage::Content::Text;
         write_message_delta(opening);
+        // The role chunk went out on this thread, so started() is certain. Later
+        // frames are sent by their own thread: a socket flush takes about as long
+        // as a tenth of a token, and generation must not wait for it.
+        if (!m_finished)
+            m_sender = std::thread([this] { send_queued(); });
         // A long prefill writes nothing, and a client that left is noticed only
         // when a write fails: a comment every few silent seconds is that write,
         // and its failure sets |abort|, which ends the prefill (#580, #581).
@@ -569,6 +577,7 @@ class ChatStream {
 
     ~ChatStream() {
         stop_keepalive();
+        close_sender();
     }
     ChatStream(const ChatStream&) = delete;
     ChatStream& operator=(const ChatStream&) = delete;
@@ -703,9 +712,57 @@ class ChatStream {
             m_keepalive->stop();
     }
 
-    // One framed write, serialized with the keepalive thread. False, and the
-    // reply stopped, when the client is gone.
+    // Hands one frame to the sender, in order. False when the client is gone; a
+    // client that stops reading holds generation once kMaxQueued bytes wait.
     bool write_frame(const std::string& framed) noexcept {
+        if (!m_sender.joinable())
+            return write_now(framed);
+        try {
+            std::unique_lock<std::mutex> lock(m_queue_mu);
+            m_queue_cv.wait(lock, [this] { return m_finished || m_queue.size() < kMaxQueued; });
+            if (m_finished)
+                return false;
+            m_queue += framed;
+        } catch (...) {
+            stop();
+            return false;
+        }
+        m_queue_cv.notify_all();
+        return true;
+    }
+
+    // Everything that queued up during one write leaves together in the next.
+    void send_queued() noexcept {
+        for (;;) {
+            std::string batch;
+            {
+                std::unique_lock<std::mutex> lock(m_queue_mu);
+                m_queue_cv.wait(lock,
+                                [this] { return m_finished || m_closing || !m_queue.empty(); });
+                if (m_finished || m_queue.empty())
+                    return;
+                batch.swap(m_queue);
+            }
+            m_queue_cv.notify_all();
+            if (!write_now(batch))
+                return;
+        }
+    }
+
+    // Sends what is queued, then ends the sender. Never called from it.
+    void close_sender() noexcept {
+        if (!m_sender.joinable())
+            return;
+        {
+            std::lock_guard<std::mutex> lock(m_queue_mu);
+            m_closing = true;
+        }
+        m_queue_cv.notify_all();
+        m_sender.join();
+    }
+
+    // One write. False, and the reply stopped, when the client is gone.
+    bool write_now(const std::string& framed) noexcept {
         std::lock_guard<std::mutex> lock(m_write_mu);
         if (m_finished)
             return false;
@@ -725,7 +782,11 @@ class ChatStream {
     // A dead socket ends the reply; generation is aborted so the session lock is
     // released instead of running to EOS behind a client that is already gone.
     void stop() noexcept {
-        m_finished = true;
+        {
+            std::lock_guard<std::mutex> lock(m_queue_mu); // no waiter may miss it
+            m_finished = true;
+        }
+        m_queue_cv.notify_all();
         if (m_abort)
             m_abort->store(true);
     }
@@ -743,6 +804,7 @@ class ChatStream {
         if (m_finished)
             return;
         stop_keepalive(); // nothing may follow the final chunk
+        close_sender();   // and everything queued goes before it
         std::lock_guard<std::mutex> lock(m_write_mu);
         if (m_finished)
             return;
@@ -771,6 +833,12 @@ class ChatStream {
     // serialized by m_write_mu.
     std::atomic<bool> m_finished{false};
     std::mutex m_write_mu;
+    static constexpr std::size_t kMaxQueued = 256 * 1024;
+    std::mutex m_queue_mu; // guards m_queue and m_closing; taken after m_write_mu
+    std::condition_variable m_queue_cv;
+    std::string m_queue;
+    bool m_closing = false;
+    std::thread m_sender;
     std::optional<::xllama::SseKeepalive> m_keepalive; // last: stopped first
 };
 
