@@ -273,6 +273,10 @@
          not MSVCP140_APP.dll), so they cannot find it from System32 in AppContainer.
          Bundling them in the package root makes them app-local and loader-accessible.
          build-uwp.ps1 copies these from the VS2022 CRT redist to uwp/ before MSBuild. -->
+    <None Include="d3dcompiler_47.dll" Condition="Exists('d3dcompiler_47.dll')">
+      <DeploymentContent>true</DeploymentContent>
+      <TargetPath>d3dcompiler_47.dll</TargetPath>
+    </None>
     <None Include="MSVCP140.dll" Condition="Exists('MSVCP140.dll')">
       <DeploymentContent>true</DeploymentContent>
       <TargetPath>MSVCP140.dll</TargetPath>
@@ -385,6 +389,7 @@
     <ClCompile Include="..\src\bridge\gpustep.cpp" />
     <ClCompile Include="..\src\bridge\d3d12_capabilities.cpp" />
     <ClCompile Include="..\src\bridge\d3d12_compute.cpp" />
+    <ClCompile Include="..\src\bridge\gpu_program.cpp" />
     <ClCompile Include="..\src\bridge\d3d12_fault_probe.cpp" />
     <ClCompile Include="..\src\bridge\d3d12_queue_probe.cpp" />
     <!-- d3d12 ggml backend: implements ggml-backend-impl.h, internal to ggml. -->
