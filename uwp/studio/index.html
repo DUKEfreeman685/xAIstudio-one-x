@@ -793,6 +793,8 @@ let sessionReady=false,chatSessions=[],imageSessions=[],chatActive=null,imageAct
 $('endpoint').value=location.origin;$('endpoint').readOnly=true;
 function err(s=''){for(const id of ['error','configError']){const el=$(id);el.textContent=s;el.classList.toggle('show',!!s)}}
 function status(s,mode=''){workerConnected=mode==='on';$('configStatus').textContent=s;updateWorker()}
+// The model has no clock: today's date always, the time only when asked about it (a changing line makes it read a long chat again).
+function nowLine(q){const d=new Date(),day=d.toLocaleDateString('en-US',{weekday:'long',year:'numeric',month:'long',day:'numeric'}),time=/\b(time|clock|hours?|now|tonight|heure|maintenant)\b/i.test(String(q))?' The current time is '+d.toLocaleTimeString('en-US',{hour:'numeric',minute:'2-digit'})+'.':'';return 'You are a helpful assistant with a clock. The current date is '+day+'.'+time}
 function controls(){const ready=!!base&&workerConnected&&!!$('model').value,chatActiveJob=chatJob&&chatJob.id===chatActive&&!chatJob.finished;$('send').disabled=!ready||running||connecting||!sessionReady;$('stop').hidden=!chatActiveJob;$('send').hidden=!!chatActiveJob;$('model').disabled=running||connecting||!models.length;$('connect').disabled=running||connecting;$('endpoint').disabled=running||connecting;$('clear').disabled=!sessionReady;$('newImages').disabled=!sessionReady;$('temp').disabled=running;$('system').disabled=running;updateWorker()}
 function localURL(raw){const u=new URL(raw.trim());if(u.origin!==location.origin)throw Error('Use the URL of this Xbox.');return location.origin}
 function request(path,opts={}){return fetch(location.origin+path,{...opts,cache:'no-store',credentials:'same-origin',redirect:'error'})}
@@ -1652,7 +1654,7 @@ async function generate(e){
  err();const item=ensureSession('chat',prompt);
  $('prompt').value='';resizePrompt($('prompt'));scroll();
  for(const id of ['rate','duration','count','first'])$(id).textContent='—';
- try{await studioStart('chat',{sessionId:item.id,title:item.title,model,prompt,temperature,reasoningBudget:supportsThinking(models.find(x=>x.id===model))?Number($('chatReasoningBudget').value):-1,system:$('system').value.trim(),lang:uiLanguage})}
+ try{await studioStart('chat',{sessionId:item.id,title:item.title,model,prompt,temperature,reasoningBudget:supportsThinking(models.find(x=>x.id===model))?Number($('chatReasoningBudget').value):-1,system:[$('system').value.trim(),nowLine(prompt)].filter(Boolean).join('\n\n'),lang:uiLanguage})}
  catch(e){err(networkError(e));$('prompt').value=prompt;resizePrompt($('prompt'))}
 }
 async function generateImage(e){

@@ -881,6 +881,7 @@ InferenceResult run_inference_llama(const InferenceParams& params) {
     DecodeLoopParams dlp;
     dlp.ctx = ctx.get();
     dlp.sampler = sampler.get();
+    dlp.sample_keep = sampler_keep(params.sampling());
     dlp.vocab = vocab;
     dlp.n_predict = params.n_predict;
     dlp.stop_sequences = &params.stop_sequences;

@@ -13,7 +13,12 @@
 // pch.h must be first: it includes <unknwn.h> before winrt/base.h (COM IUnknown
 // guard). Sockets + Json are the WinRT namespaces pch.h does not already pull in.
 #include "pch.h"
+#include "xllama/gpu_program.h"
+#include <sstream>
 #include <atomic>
+#include <condition_variable>
+#include <mutex>
+#include <thread>
 #include <winrt/Windows.ApplicationModel.h>
 #include <winrt/Windows.Data.Json.h>
 #include <winrt/Windows.Networking.Sockets.h>
@@ -52,6 +57,7 @@
     #include "xllama/model_provision.h"
     #include "xllama/path_utils.h"
     #include "xllama/personalize.h"
+    #include "xllama/piece_queue.h"
     #include "xllama/platform.h"
     #include "xllama/preference_capture.h"
     #include "xllama/prompt_budget.h"
@@ -271,6 +277,56 @@ void write_response(StreamSocket const& socket, const char* status, const std::s
     out += "\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n";
     out += json;
     write_raw(socket, out);
+}
+
+// Raw bytes with the run's timings in a header (speech, gpu_program.h).
+void write_bytes(StreamSocket const& socket, const std::string& body, const std::string& info) {
+    DataWriter writer(socket.OutputStream());
+    const std::string head = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: " +
+                             std::to_string(body.size()) + "\r\nX-Info: " + info +
+                             "\r\nConnection: close\r\n\r\n";
+    const std::string all = head + body;
+    writer.WriteBytes(winrt::array_view<const uint8_t>(
+        reinterpret_cast<const uint8_t*>(all.data()),
+        reinterpret_cast<const uint8_t*>(all.data()) + all.size()));
+    writer.StoreAsync().get();
+    writer.FlushAsync().get();
+    writer.DetachStream();
+}
+
+// POST /v1/gpu/run    "NAME PROFILE N0 N1 ...\n" + input bytes
+// POST /v1/gpu/voice  "FILE THREADS NOISE LENGTH NOISE_W ID ID ...\n"
+// POST /v1/gpu/reset
+void handle_gpu(StreamSocket const& socket, const HttpRequest& req) {
+    const size_t eol = req.body.find('\n');
+    std::istringstream line(req.body.substr(0, eol));
+    ::xllama::gpuprog::Result r;
+    std::string name;
+    line >> name;
+    if (req.path == "/v1/gpu/reset") {
+        ::xllama::gpuprog::reset();
+    } else if (req.path == "/v1/gpu/voice") {
+        int threads = 4;
+        float noise = 0.667f, length = 1.0f, noise_w = 0.8f;
+        line >> threads >> noise >> length >> noise_w;
+        std::vector<long long> ids;
+        for (long long v; line >> v && ids.size() < 4096;)
+            ids.push_back(v);
+        r = ::xllama::gpuprog::encode_voice(name, ids, noise, length, noise_w,
+                                            std::clamp(threads, 1, 6));
+    } else {
+        int profile = 0;
+        line >> profile;
+        std::vector<int> numbers;
+        for (int v; line >> v && numbers.size() < 8;)
+            numbers.push_back(v);
+        r = ::xllama::gpuprog::run(name, eol == std::string::npos ? std::string() : req.body.substr(eol + 1),
+                                   numbers, profile != 0);
+    }
+    if (!r.error.empty())
+        write_response(socket, "500 Internal Server Error", openai_error_json(r.error));
+    else
+        write_bytes(socket, r.output, r.info);
 }
 
 // The 200 head of a native Ollama stream (pull progress, chat and generate).
@@ -550,6 +606,11 @@ class ChatStream {
         opening.role = true;
         opening.content = ChatReplyMessage::Content::Text;
         write_message_delta(opening);
+        // The role chunk went out on this thread, so started() is certain. Later
+        // frames are sent by their own thread: a socket flush takes about as long
+        // as a tenth of a token, and generation must not wait for it.
+        if (!m_finished)
+            m_sender = std::thread([this] { send_queued(); });
         // A long prefill writes nothing, and a client that left is noticed only
         // when a write fails: a comment every few silent seconds is that write,
         // and its failure sets |abort|, which ends the prefill (#580, #581).
@@ -569,6 +630,7 @@ class ChatStream {
 
     ~ChatStream() {
         stop_keepalive();
+        close_sender();
     }
     ChatStream(const ChatStream&) = delete;
     ChatStream& operator=(const ChatStream&) = delete;
@@ -703,9 +765,57 @@ class ChatStream {
             m_keepalive->stop();
     }
 
-    // One framed write, serialized with the keepalive thread. False, and the
-    // reply stopped, when the client is gone.
+    // Hands one frame to the sender, in order. False when the client is gone; a
+    // client that stops reading holds generation once kMaxQueued bytes wait.
     bool write_frame(const std::string& framed) noexcept {
+        if (!m_sender.joinable())
+            return write_now(framed);
+        try {
+            std::unique_lock<std::mutex> lock(m_queue_mu);
+            m_queue_cv.wait(lock, [this] { return m_finished || m_queue.size() < kMaxQueued; });
+            if (m_finished)
+                return false;
+            m_queue += framed;
+        } catch (...) {
+            stop();
+            return false;
+        }
+        m_queue_cv.notify_all();
+        return true;
+    }
+
+    // Everything that queued up during one write leaves together in the next.
+    void send_queued() noexcept {
+        for (;;) {
+            std::string batch;
+            {
+                std::unique_lock<std::mutex> lock(m_queue_mu);
+                m_queue_cv.wait(lock,
+                                [this] { return m_finished || m_closing || !m_queue.empty(); });
+                if (m_finished || m_queue.empty())
+                    return;
+                batch.swap(m_queue);
+            }
+            m_queue_cv.notify_all();
+            if (!write_now(batch))
+                return;
+        }
+    }
+
+    // Sends what is queued, then ends the sender. Never called from it.
+    void close_sender() noexcept {
+        if (!m_sender.joinable())
+            return;
+        {
+            std::lock_guard<std::mutex> lock(m_queue_mu);
+            m_closing = true;
+        }
+        m_queue_cv.notify_all();
+        m_sender.join();
+    }
+
+    // One write. False, and the reply stopped, when the client is gone.
+    bool write_now(const std::string& framed) noexcept {
         std::lock_guard<std::mutex> lock(m_write_mu);
         if (m_finished)
             return false;
@@ -725,7 +835,11 @@ class ChatStream {
     // A dead socket ends the reply; generation is aborted so the session lock is
     // released instead of running to EOS behind a client that is already gone.
     void stop() noexcept {
-        m_finished = true;
+        {
+            std::lock_guard<std::mutex> lock(m_queue_mu); // no waiter may miss it
+            m_finished = true;
+        }
+        m_queue_cv.notify_all();
         if (m_abort)
             m_abort->store(true);
     }
@@ -743,6 +857,7 @@ class ChatStream {
         if (m_finished)
             return;
         stop_keepalive(); // nothing may follow the final chunk
+        close_sender();   // and everything queued goes before it
         std::lock_guard<std::mutex> lock(m_write_mu);
         if (m_finished)
             return;
@@ -771,6 +886,12 @@ class ChatStream {
     // serialized by m_write_mu.
     std::atomic<bool> m_finished{false};
     std::mutex m_write_mu;
+    static constexpr std::size_t kMaxQueued = 256 * 1024;
+    std::mutex m_queue_mu; // guards m_queue and m_closing; taken after m_write_mu
+    std::condition_variable m_queue_cv;
+    std::string m_queue;
+    bool m_closing = false;
+    std::thread m_sender;
     std::optional<::xllama::SseKeepalive> m_keepalive; // last: stopped first
 };
 
@@ -1313,9 +1434,18 @@ std::string handle_chat_locked(const ::xllama::ApiRequestFields& fields, const s
             status = "400 Bad Request";
             return openai_error_json(error, "invalid_value", "options.num_ctx");
         }
-        if (context)
+        // A resident model with at least this context serves the request as it is:
+        // clients that ask for different sizes would reload it (3.5 s) in turns.
+        // Keep the compressed 128k session warm across short voice and
+        // full text requests. Still apply the client's smaller policy limit.
+        const bool warm_kv = model == "lfm25-1.2b-instruct" && sp.kv_q8 &&
+                             ::xllama::read_local_int("onex-warm.txt", 1) != 0;
+        if (!warm_kv && context && !(hub.session && hub.model == model &&
+                hub.params.n_ctx >= *context && hub.params.n_ctx <= sp.n_ctx))
             sp.n_ctx = *context;
-        policy_n_ctx = sp.n_ctx;
+        else if (!warm_kv && context)
+            sp.n_ctx = hub.params.n_ctx;
+        policy_n_ctx = warm_kv && context ? *context : sp.n_ctx;
         const ::xllama::ApiTokenLimit limit =
             read_max_tokens(fields, policy_n_ctx, native != nullptr);
         if (!limit.error.empty()) {
@@ -1502,14 +1632,19 @@ std::string handle_chat_locked(const ::xllama::ApiRequestFields& fields, const s
         // #585, before the stop filter
         ::xllama::ReasoningTokenCounter reasoning_tokens(fmt.reasoning_prefill(),
                                                          fmt.thinking_markup);
-        gp.on_token = [&stop_filter, &send, &reasoning_tokens](std::string_view piece) {
-            reasoning_tokens.push(piece);
-            const std::string text = stop_filter.push(piece);
-            if (!text.empty())
-                send(text, false);
-        };
+        // Off the decode thread: the GPU computes the next token meanwhile.
+        ::xllama::PieceQueue pieces(
+            [&stop_filter, &send, &reasoning_tokens](std::string_view piece) {
+                reasoning_tokens.push(piece);
+                const std::string text = stop_filter.push(piece);
+                if (!text.empty())
+                    send(text, false);
+            },
+            [&abort] { abort.store(true); });
+        gp.on_token = [&pieces](std::string_view piece) { pieces.push(piece); };
         try {
             const ::xllama::InferenceResult r = session->generate(gp);
+            pieces.finish(); // everything below follows the last piece
             // 200 is already on the wire: only the stream can report the outcome.
             // A client that disconnected aborts the loop; the partial result is
             // still a success, and the finish write is dropped by the dead socket.
@@ -1527,6 +1662,7 @@ std::string handle_chat_locked(const ::xllama::ApiRequestFields& fields, const s
                         reasoning_tokens.count(fmt.strip_thinking_content));
             status = "200 OK";
         } catch (...) {
+            pieces.drain(); // the worker still owns the stream until here
             // Generation or JSON serialization failed after the head was sent.
             // write_error is noexcept; the empty body keeps the outer handler
             // from writing a plain HTTP response on top of the stream.
@@ -2600,6 +2736,10 @@ void handle_connection(StreamSocket const& socket, uint64_t generation) {
              req.path == "/api/embeddings" || req.path == "/v1/chat/completions" ||
              req.path == "/v1/embeddings" || req.path == "/v1/images/generations")) {
             write_response(socket, ::xllama::kApiBusyStatus, openai_error_json("studio job running"));
+            return;
+        }
+        if (req.method == "POST" && req.path.rfind("/v1/gpu/", 0) == 0) {
+            handle_gpu(socket, req);
             return;
         }
         if (req.method == "GET" && req.path == "/health") {
