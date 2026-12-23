@@ -4,8 +4,11 @@
 // place. Needs llama.h, so it stays out of the public include/ tree.
 #pragma once
 
+#include "guess_table.h"
 #include "llama.h"
 #include "llama_transfer.h"
+#include "lazy_logits.h"
+#include "top_logits.h"
 #include "xllama/chat_prompt.h" // apply_stop_sequences
 #include "xllama/inference_params.h"
 #include "xllama/inference_progress.h" // prefill/decode progress + stall watchdog
@@ -13,6 +16,7 @@
 #include "xllama/reasoning_budget.h"   // ReasoningBudgetMeter (#680)
 #include "xllama/speculative.h"        // prompt_lookup_draft (#210)
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -116,6 +120,11 @@ inline bool prefill_chunked(llama_context* ctx, const llama_token* tokens, int n
 struct DecodeLoopParams {
     llama_context* ctx = nullptr;
     llama_sampler* sampler = nullptr;
+    // sampler_keep() of the chain's settings: only that many of the highest logits
+    // are offered to it. 0 = the whole vocabulary.
+    int sample_keep = 0;
+    // Never picked (LLAMA_TOKEN_NULL: none), e.g. </think> after an empty think block.
+    llama_token banned = LLAMA_TOKEN_NULL;
     const llama_vocab* vocab = nullptr;
     int n_predict = 0;
     const std::vector<std::string>* stop_sequences = nullptr;
@@ -148,6 +157,16 @@ struct DecodeLoopParams {
     std::vector<llama_token>* token_history = nullptr;
     int spec_n_gram = kSpecNgramDefault;
     int spec_k = kSpecDraftKDefault;
+    // Check guesses in the pass that computes the sampled token (chain_loop).
+    // For a backend whose pass costs about the same for one token or two.
+    bool chain = false;
+    const GuessTable* guesses = nullptr;
+    int guess_min_percent = 0;
+    bool index_lookup = false;
+    bool adaptive_lookup = false;
+    int guess_len = 1;          // table guesses in a row per pass (1..3)
+    int guess_next_percent = 40; // each one after the first needs this confidence
+    bool guess_pad = true; // always two tokens per pass: one graph shape to reuse
 
     // Bench only: keep decoding through end-of-generation so every run decodes
     // exactly n_predict tokens. Two backends whose arithmetic differs (CPU q8
@@ -173,6 +192,8 @@ struct DecodeLoopResult {
     int decode_rc = 0;
     int n_drafted = 0;
     int n_accepted = 0;
+    int n_passes = 0;                                     // chain_loop only
+    double sample_ms = 0.0, emit_ms = 0.0, decode_ms = 0.0; // chain_loop only
     bool reasoning_budget_closed = false; // #680: the loop forced </think>
     // One instant per generated token (InferenceResult::token_times).
     std::vector<std::chrono::steady_clock::time_point> token_times;
@@ -345,23 +366,67 @@ inline bool emit_token(const DecodeLoopParams& p, llama_token token, std::string
     return p.stop_sequences && apply_stop_sequences(output_text, *p.stop_sequences, new_from);
 }
 
+// The chain's pick from the highest logits only, not accepted yet.
+// LLAMA_TOKEN_NULL: no usable bound, take the whole-vocabulary path.
+inline llama_token pick_from_top(const DecodeLoopParams& p, int32_t idx) {
+    if (p.sample_keep <= 0)
+        return LLAMA_TOKEN_NULL;
+    const float* logits = llama_get_logits_ith(p.ctx, idx);
+    if (!logits)
+        return LLAMA_TOKEN_NULL;
+    logits = LazyLogits::get().view(logits);
+    thread_local std::vector<std::int32_t> ids;
+    thread_local std::vector<llama_token_data> cur;
+    const bool ban = p.banned != LLAMA_TOKEN_NULL;
+    top_logits(logits, llama_vocab_n_tokens(p.vocab), p.sample_keep + (ban ? 1 : 0), ids);
+    if (ban)
+        ids.erase(std::remove(ids.begin(), ids.end(), p.banned), ids.end());
+    if (ids.empty())
+        return LLAMA_TOKEN_NULL;
+    cur.clear();
+    for (const std::int32_t id : ids)
+        cur.push_back(llama_token_data{id, logits[id], 0.0f});
+    llama_token_data_array all{cur.data(), cur.size(), -1, false};
+    llama_sampler_apply(p.sampler, &all);
+    if (all.selected < 0 || static_cast<size_t>(all.selected) >= all.size)
+        return LLAMA_TOKEN_NULL;
+    return all.data[all.selected].id;
+}
+
+// llama_sampler_sample, through pick_from_top when it can be used.
+inline llama_token sample_token(const DecodeLoopParams& p, int32_t idx) {
+    const llama_token id = pick_from_top(p, idx);
+    if (id == LLAMA_TOKEN_NULL) {
+        LazyLogits::get().fill();
+        return llama_sampler_sample(p.sampler, p.ctx, idx);
+    }
+    llama_sampler_accept(p.sampler, id);
+    return id;
+}
+
 // One token through the chain, checked against the grammar the way llama-server
 // samples (common/sampling.cpp): the chain picks, the grammar checks only that
 // token, and only a rejection pays a grammar pass over the whole vocabulary.
 // llama_sampler_sample would accept into the chain on its own, so a resample
 // would accept twice; here both samplers accept the final token once.
 inline llama_token sample_with_grammar(const DecodeLoopParams& p) {
+    LazyLogits::get().fill();
     const float* logits = llama_get_logits_ith(p.ctx, -1);
     const int n_vocab = llama_vocab_n_tokens(p.vocab);
-    std::vector<llama_token_data> cur(static_cast<size_t>(n_vocab));
+    std::vector<llama_token_data> cur;
     auto fill = [&] {
+        cur.resize(static_cast<size_t>(n_vocab));
         for (llama_token i = 0; i < n_vocab; ++i)
             cur[static_cast<size_t>(i)] = llama_token_data{i, logits[i], 0.0f};
         return llama_token_data_array{cur.data(), cur.size(), -1, false};
     };
-    llama_token_data_array all = fill();
-    llama_sampler_apply(p.sampler, &all);
-    llama_token id = all.data[all.selected].id;
+    llama_token_data_array all{};
+    llama_token id = pick_from_top(p, -1);
+    if (id == LLAMA_TOKEN_NULL) {
+        all = fill();
+        llama_sampler_apply(p.sampler, &all);
+        id = all.data[all.selected].id;
+    }
 
     llama_token_data one_data{id, 1.0f, 0.0f};
     llama_token_data_array one{&one_data, 1, -1, false};
@@ -401,10 +466,32 @@ inline int decode_one(llama_context* ctx, llama_token token) {
 // so the same sampler chain can sample at each batch index (#210 W2.2).
 // Positions are explicit from the current seq_pos_max so auto-tracking cannot
 // disagree with seq_rm on a partial accept.
-inline int decode_verify_batch(llama_context* ctx, const std::vector<llama_token>& feed) {
+struct VerifyScratch {
+    llama_pos pos[17];
+    int32_t counts[17];
+    llama_seq_id ids[17] = {};
+    llama_seq_id* seq[17];
+    int8_t logits[17];
+};
+
+inline int decode_verify_batch(llama_context* ctx, const std::vector<llama_token>& feed,
+                               VerifyScratch* scratch = nullptr) {
     if (feed.empty())
         return 0;
-    llama_batch batch = llama_batch_init(static_cast<int32_t>(feed.size()), 0, 1);
+    const bool reuse = scratch && feed.size() <= 17;
+    llama_batch batch{};
+    llama_token tokens[17];
+    if (reuse) {
+        batch.token = tokens;
+        batch.pos = scratch->pos;
+        batch.n_seq_id = scratch->counts;
+        batch.seq_id = scratch->seq;
+        batch.logits = scratch->logits;
+        for (size_t i = 0; i < feed.size(); ++i)
+            batch.seq_id[i] = &scratch->ids[i];
+    } else {
+        batch = llama_batch_init(static_cast<int32_t>(feed.size()), 0, 1);
+    }
     llama_memory_t mem = llama_get_memory(ctx);
     const llama_pos pos0 = llama_memory_seq_pos_max(mem, 0) + 1;
     for (size_t i = 0; i < feed.size(); ++i) {
@@ -416,7 +503,7 @@ inline int decode_verify_batch(llama_context* ctx, const std::vector<llama_token
     }
     batch.n_tokens = static_cast<int32_t>(feed.size());
     const int rc = gguf_decode_checked(ctx, batch);
-    llama_batch_free(batch);
+    if (!reuse) llama_batch_free(batch);
     return rc;
 }
 
@@ -520,7 +607,233 @@ inline std::vector<llama_token> tokenize_reasoning_close(const llama_vocab* voca
 // sampling index 0 for the first draft diverged from sequential greedy even
 // with n_spec_accepted=0 — batch logits after lead were not equivalent to a
 // single-token decode of lead on this stack. Commit lead first, then speculate.
+namespace detail {
+
+// Per-generation index of accepted history only. Hash collisions are
+// resolved by comparing tokens. Most recent wins ties.
+struct HistoryIndex {
+    std::vector<int> heads, prev;
+    static unsigned bucket(llama_token a, llama_token b) {
+        return (static_cast<unsigned>(a) * 2654435761u + static_cast<unsigned>(b)) & 4095u;
+    }
+    // Longest earlier match of history + t; end = its last index. end may be the last history
+    // entry (a repeating text): what follows then starts with t itself, see `after` in chain_loop.
+    int find(const std::vector<llama_token>& h, llama_token t, int& end) {
+        const int n = static_cast<int>(h.size());
+        if (n < 3) return 0;
+        if (heads.empty() || prev.size() > h.size()) {
+            heads.assign(4096, -1);
+            prev.assign(1, -1);
+        }
+        while (prev.size() < h.size()) {
+            const int i = static_cast<int>(prev.size());
+            int& head = heads[bucket(h[i-1], h[i])];
+            prev.push_back(head);
+            head = i;
+        }
+        int best = 0;
+        for (int e = heads[bucket(h.back(), t)]; e >= 1; e = prev[e]) {
+            if (h[e] != t || h[e-1] != h.back()) continue;
+            int len = 2;
+            while (len < 16 && len <= e && h[e-len] == h[n-len]) ++len;
+            if (len > best) {
+                best = len;
+                end = e;
+                if (best == 16) break;
+            }
+        }
+        return best;
+    }
+};
+
+// What followed the latest earlier occurrence of the last n_gram tokens of
+// history + token, at most k_max tokens.
+inline void lookup_after(const std::vector<llama_token>& history, llama_token token, int n_gram,
+                         int k_max, std::vector<llama_token>& feed) {
+    const auto n = static_cast<std::ptrdiff_t>(history.size());
+    if (n_gram < 1 || k_max < 1 || n < n_gram)
+        return;
+    for (std::ptrdiff_t e = n - 1; e >= n_gram - 1; --e) {
+        if (history[static_cast<std::size_t>(e)] != token)
+            continue;
+        bool match = true;
+        for (std::ptrdiff_t j = 1; j < n_gram && match; ++j)
+            match = history[static_cast<std::size_t>(e - j)] ==
+                    history[static_cast<std::size_t>(n - j)];
+        if (!match)
+            continue;
+        for (std::ptrdiff_t i = e + 1; i < n && k_max > 0; ++i, --k_max)
+            feed.push_back(history[static_cast<std::size_t>(i)]);
+        return;
+    }
+}
+
+} // namespace detail
+
+// One pass per iteration: the sampled token plus guesses at what follows it.
+// Each guess is compared with what the sampler picks from the logits before it,
+// so the text is what plain decoding would give; a wrong guess is trimmed from
+// the cache and the sampler's own pick starts the next pass.
+inline DecodeLoopResult chain_loop(const DecodeLoopParams& p, std::string& output_text) {
+    using clock = std::chrono::steady_clock;
+    DecodeLoopResult out;
+    const auto ms = [](clock::time_point a) {
+        return std::chrono::duration<double, std::milli>(clock::now() - a).count();
+    };
+    const auto interrupted = [&]() {
+        if ((p.abort_flag && p.abort_flag->load()) || (p.watchdog && p.watchdog->aborted())) {
+            out.termination = DecodeTermination::Cancelled;
+            return true;
+        }
+        return false;
+    };
+    const auto sample = [&](int32_t idx) {
+        const auto t = clock::now();
+        const llama_token id = detail::sample_token(p, idx);
+        out.sample_ms += ms(t);
+        return id;
+    };
+    const auto emit = [&](llama_token id) {
+        const auto t = clock::now();
+        out.count_token();
+        const bool stopped = detail::emit_token(p, id, output_text);
+        out.emit_ms += ms(t);
+        return stopped;
+    };
+    llama_memory_t mem = llama_get_memory(p.ctx);
+    llama_token pending = LLAMA_TOKEN_NULL;
+    std::vector<llama_token> feed;
+    detail::VerifyScratch scratch;
+    detail::HistoryIndex index;
+    feed.reserve(18);
+    int streak = 0; // passes in a row whose looked-up guesses all held
+    bool done = false;
+    while (!done && out.n_generated < p.n_predict && !interrupted()) {
+        const llama_token token = pending != LLAMA_TOKEN_NULL ? pending : sample(-1);
+        pending = LLAMA_TOKEN_NULL;
+        if (detail::stops_at_eog(p, token)) {
+            out.termination = DecodeTermination::EndOfGeneration;
+            break;
+        }
+        if (out.n_generated == 0 && p.decode_start != clock::time_point{})
+            out.first_token_ms = ms(p.decode_start);
+        const bool stopped = emit(token);
+        feed.assign(1, token);
+        const int room = stopped ? 0
+                                 : std::min(p.n_predict - out.n_generated,
+                                            static_cast<int>(llama_n_batch(p.ctx)) - 1);
+        bool looked_up = false;
+        if (room > 0) {
+            // A first hit risks one guess; only a hit that held earns a long one.
+            int end = -1;
+            const auto& history = *p.token_history;
+            const int match = p.index_lookup ? index.find(history, token, end) : 0;
+            // The token j places after the match, in history + feed: a repeating text wraps around.
+            const auto after = [&](int j) {
+                const auto i = static_cast<std::size_t>(end + 1 + j);
+                return i < history.size() ? history[i] : feed[i - history.size()];
+            };
+            if (!p.index_lookup) {
+                detail::lookup_after(history, token, p.spec_n_gram,
+                                     std::min(room, streak > 0 ? p.spec_k : 1), feed);
+            } else if (match >= 3) {
+                // Limit first attempts on ambiguous short matches to one four-column pass.
+                const int limit = p.adaptive_lookup && !streak && match < 7 ?
+                    std::min(3, p.spec_k) : p.spec_k;
+                const int k = std::min(room, streak > 0 || match >= 5 ? limit : 1);
+                for (int j = 0; j < k; ++j)
+                    feed.push_back(after(j));
+            }
+            looked_up = feed.size() > 1;
+            if (!looked_up && p.guesses) {
+                llama_token ctx[3];
+                const auto& h = *p.token_history;
+                const int have = static_cast<int>(std::min<std::size_t>(h.size(), 2));
+                for (int i = 0; i < have; ++i)
+                    ctx[2 - have + i] = h[h.size() - static_cast<std::size_t>(have - i)];
+                ctx[2] = token;
+                const llama_token g = p.guesses->next(ctx + 3, have + 1,
+                    match == 2 && p.guess_min_percent == 0 ? 25 : p.guess_min_percent);
+                if (g >= 0) {
+                    feed.push_back(g);
+                    for (int more = 1; more < std::min(room, p.guess_len); ++more) {
+                        const std::size_t f = feed.size();
+                        ctx[0] = f > 2 ? feed[f - 3] : (h.empty() ? feed[0] : h.back());
+                        ctx[1] = feed[f - 2];
+                        ctx[2] = feed[f - 1];
+                        const llama_token g2 = p.guesses->next(ctx + 3, 3, p.guess_next_percent);
+                        if (g2 < 0)
+                            break;
+                        feed.push_back(g2);
+                    }
+                } else if (match == 2 && p.guess_min_percent == 0) {
+                    feed.push_back(after(0));
+                    looked_up = true;
+                }
+            }
+        }
+        out.n_drafted += static_cast<int>(feed.size()) - 1;
+        if (feed.size() == 1 && room > 0 && p.guess_pad)
+            feed.push_back(token); // nearly always wrong, and nearly free
+        else if (feed.size() == 3 && !looked_up && p.guess_pad && room > 2)
+            feed.push_back(token); // four columns cost what three do, and one graph shape less
+        const int n_feed = static_cast<int>(feed.size());
+        const llama_pos pos_before = llama_memory_seq_pos_max(mem, 0);
+        const auto t = clock::now();
+        const int rc = n_feed == 1 ? detail::decode_one(p.ctx, token)
+                                   : detail::decode_verify_batch(p.ctx, feed, p.index_lookup ? &scratch : nullptr);
+        out.decode_ms += ms(t);
+        ++out.n_passes;
+        if (rc) {
+            out.fail_decode(rc);
+            break;
+        }
+        detail::accept_token(p, token);
+        if (stopped) {
+            out.termination = DecodeTermination::StopSequence;
+            break;
+        }
+        int kept = 1;
+        for (; kept < n_feed && !done; ) {
+            if (interrupted()) {
+                done = true;
+                break;
+            }
+            const llama_token cand = sample(kept - 1);
+            if (detail::stops_at_eog(p, cand)) {
+                out.termination = DecodeTermination::EndOfGeneration;
+                done = true;
+                break;
+            }
+            if (cand != feed[static_cast<std::size_t>(kept)]) {
+                pending = cand;
+                break;
+            }
+            ++out.n_accepted;
+            const bool stop = emit(cand);
+            detail::accept_token(p, cand); // its cache cell is already written
+            ++kept;
+            if (stop) {
+                out.termination = DecodeTermination::StopSequence;
+                done = true;
+            }
+        }
+        if (looked_up)
+            streak = kept == n_feed ? streak + 1 : 0;
+        if (!detail::trim_verify_tail(mem, pos_before, kept, n_feed)) {
+            log_output("[xllama] chain: seq_rm refused, aborting generation\n");
+            out.termination = DecodeTermination::RewindFailure;
+            break;
+        }
+        if (p.watchdog)
+            p.watchdog->on_decode_token(out.n_generated);
+    }
+    return out;
+}
+
 inline DecodeLoopResult decode_loop(const DecodeLoopParams& p, std::string& output_text) {
+    if (p.chain && p.token_history != nullptr && p.grammar == nullptr && !p.reasoning_budget)
+        return chain_loop(p, output_text);
     DecodeLoopResult out;
     const bool spec_enabled =
         p.prompt_lookup && p.token_history != nullptr && p.spec_k > 0 && p.grammar == nullptr;
@@ -550,7 +863,7 @@ inline DecodeLoopResult decode_loop(const DecodeLoopParams& p, std::string& outp
             continue;
         }
         llama_token token =
-            p.grammar ? detail::sample_with_grammar(p) : llama_sampler_sample(p.sampler, p.ctx, -1);
+            p.grammar ? detail::sample_with_grammar(p) : detail::sample_token(p, -1);
         if (detail::stops_at_eog(p, token)) {
             out.termination = DecodeTermination::EndOfGeneration;
             log_output("[xllama] EOG after " + std::to_string(out.n_generated) + " tokens\n");
@@ -587,7 +900,7 @@ inline DecodeLoopResult decode_loop(const DecodeLoopParams& p, std::string& outp
         // Verify draft[0] against the logits we already have after the lead
         // (same sample classic would take next). If it disagrees, that sample
         // *is* the true next token — classic_step it and skip the batch.
-        const llama_token first = llama_sampler_sample(p.sampler, p.ctx, -1);
+        const llama_token first = detail::sample_token(p, -1);
         if (detail::stops_at_eog(p, first)) {
             out.termination = DecodeTermination::EndOfGeneration;
             log_output("[xllama] EOG after " + std::to_string(out.n_generated) +
@@ -663,7 +976,7 @@ inline DecodeLoopResult decode_loop(const DecodeLoopParams& p, std::string& outp
             }
             // Logits after feed[i-1] (batch index i-1) predict feed[i].
             const llama_token cand =
-                llama_sampler_sample(p.sampler, p.ctx, static_cast<int32_t>(i - 1));
+                detail::sample_token(p, static_cast<int32_t>(i - 1));
             const llama_token drafted = feed[i];
             if (cand == drafted) {
                 ++out.n_accepted;
