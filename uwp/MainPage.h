@@ -71,6 +71,8 @@ class MainPageController : public std::enable_shared_from_this<MainPageControlle
     void BuildUI();
     #ifndef XLLAMA_STORE_SKU
     void BuildStudioUI();
+    winrt::Windows::UI::Xaml::Controls::Grid m_padChat{nullptr};
+    bool m_padActive = false;
     winrt::fire_and_forget PrepareStudioModels();
     void RefreshStudioStatus();
     void WakeStudioScreen();

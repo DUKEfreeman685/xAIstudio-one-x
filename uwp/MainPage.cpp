@@ -287,6 +287,11 @@ void MainPageController::BuildUI() {
     // Dark theme fallback on desktop (Xbox inherits from Application)
     m_root.RequestedTheme(ElementTheme::Dark);
     #ifndef XLLAMA_STORE_SKU
+    m_padChat = outerGrid;
+    m_promptInput.MinHeight(64);
+    m_promptInput.MaxHeight(100);
+    m_promptInput.PlaceholderText(L"Y  Type    X  Send    B  Stop    View  Studio    Menu  Settings");
+    m_runButton.Content(icon_label(0xE724, L"Send"));
     BuildStudioUI();
     #endif
 }
@@ -334,7 +339,7 @@ void MainPageController::BuildStudioUI() {
     m_studioUrl = line(L"", 46, white);
     m_studioUrl.FontWeight(FontWeights::SemiLight());
     content.Children().Append(m_studioUrl);
-    m_studioInstruction = line(L"Open in your browser", 16, muted);
+    m_studioInstruction = line(L"A  Chat on Xbox     ·     Menu  Settings     ·     Or open in your browser", 16, muted);
     m_studioInstruction.Margin(ThicknessHelper::FromLengths(0, 12, 0, 0));
     content.Children().Append(m_studioInstruction);
 
@@ -481,6 +486,7 @@ winrt::fire_and_forget MainPageController::PrepareStudioModels() {
         m_model_filename = kStudioDefaultChat;
         LoadModelName();
         m_model_ready.store(true);
+        m_runButton.IsEnabled(true);
         m_root.Focus(FocusState::Programmatic);
     } else {
         m_studioRetry.Focus(FocusState::Programmatic);
@@ -560,7 +566,8 @@ void MainPageController::Init() {
             e.Handled(true); // suppress the shell exit even if the page is gone
             if (auto s = self.lock()) {
                 #ifndef XLLAMA_STORE_SKU
-                s->WakeStudioScreen();
+                if (s->m_padActive) s->OnCancelClick(nullptr, RoutedEventArgs{});
+                else s->WakeStudioScreen();
                 #else
                 s->OnCancelClick(nullptr, RoutedEventArgs{});
                 #endif
@@ -577,8 +584,32 @@ void MainPageController::Init() {
             #ifndef XLLAMA_STORE_SKU
             const bool wasBlank = s->m_studioBlank;
             s->WakeStudioScreen();
-            if (!wasBlank && e.Key() == VK::GamepadMenu)
+            if (s->m_padActive) {
+                if (e.Key() == VK::GamepadView) {
+                    s->m_padActive = false;
+                    s->m_root.Content(s->m_studioScreen);
+                    s->m_root.Focus(FocusState::Programmatic);
+                } else if (e.Key() == VK::GamepadMenu) {
+                    s->ShowSettings();
+                } else if (e.Key() == VK::GamepadY) {
+                    s->m_promptInput.Focus(FocusState::Programmatic);
+                } else if (e.Key() == VK::GamepadX) {
+                    if (s->m_runButton.IsEnabled() && !s->m_is_running.load()) {
+                        auto prompt = s->m_promptInput.Text();
+                        if (!prompt.empty()) {
+                            s->m_promptInput.Text(L"");
+                            s->StartInference(std::wstring(prompt.c_str()));
+                        }
+                    }
+                } else return; // XAML handles directional navigation and A.
+            } else if (s->m_studioPrepared &&
+                       (e.Key() == VK::GamepadA || e.Key() == VK::GamepadView)) {
+                s->m_padActive = true;
+                s->m_root.Content(s->m_padChat);
+                s->m_promptInput.Focus(FocusState::Programmatic);
+            } else if (!wasBlank && e.Key() == VK::GamepadMenu) {
                 s->ShowSettings();
+            }
             e.Handled(true);
             return;
             #endif
