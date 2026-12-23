@@ -104,7 +104,7 @@ void MainPageController::RefreshStudioStatus() {
     if (!ready || !m_studioWasReady)
         WakeStudioScreen();
     m_studioWasReady = ready;
-    if (ready && !m_studioBlank &&
+    if (ready && !m_padActive && !m_studioBlank &&
         std::chrono::steady_clock::now() - m_studioLastInput >= std::chrono::seconds(60)) {
         m_studioBlank = true;
         m_studioScreen.Opacity(0.0);

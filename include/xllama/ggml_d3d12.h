@@ -280,7 +280,9 @@ struct D3d12RopeParams {
 
 // Fill `table` (2 * n_dims / 2 floats: cos, sin per rotated pair) for one
 // position, as ggml_rope_cache_init does with ext_factor == 0.
-void d3d12_rope_cache(const D3d12RopeParams& p, std::int32_t pos, float* table);
+// `factors` (n_dims / 2 floats or null) divide the angles, one per pair.
+void d3d12_rope_cache(const D3d12RopeParams& p, std::int32_t pos, float* table,
+                      const float* factors = nullptr);
 
 // Host emulation of shaders/ggml_d3d12_rope_f32.hlsl over a dense [ne0, rows,
 // tokens] activation (tests): x/y have ne0 * rows * tokens floats.
@@ -474,6 +476,10 @@ bool ggml_d3d12_register();
 // True once a failed or timed-out submission has switched the backend off for
 // the process. Never creates the device; false on non-Windows.
 bool ggml_d3d12_disabled();
+// Attention, KV cache and conv state run on the GPU too (Xbox One X kernels).
+bool ggml_d3d12_full_graph();
+// Before loading a model: whether its architecture is covered end to end.
+void ggml_d3d12_set_full_graph(bool on);
 
 // --- Console selftest (d3d12be.flag) ---
 

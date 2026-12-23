@@ -5,6 +5,7 @@
 
 // clang-format off
 #include "pch.h"
+#include "xllama/local_knob.h"
 #include "model-downloader.h"
 #include "studio-verified-models.h"
 #include <bcrypt.h>
@@ -1003,6 +1004,8 @@ SessionParams CatalogueSessionParams(const std::string& model) {
     SessionParams sp =
         resolve_session_params(model, c, resolve_model_path(model), bridge::gguf_gpu_layers_knob(),
                                bridge::gguf_n_threads_knob());
+    if (sp.n_gpu_layers > 0 && (model == "lfm2-1.2b" || model == "lfm25-1.2b-instruct"))
+        sp.kv_q8 = read_local_int("onex-kv8.txt", 0) != 0;
     sp.prefix_snapshots = prefix_snapshots_enabled(bridge::hybrid_prefix_snapshots_knob());
     return sp;
 }
