@@ -48,9 +48,57 @@
     // include/ (common/fit.cpp includes it the same way).
     #include "../src/llama-ext.h"
 
+    #include <atomic>
+    #include <thread>
     #include <vector>
 
+    #ifdef _WIN32
+        #ifndef NOMINMAX
+            #define NOMINMAX
+        #endif
+        #ifndef WIN32_LEAN_AND_MEAN
+            #define WIN32_LEAN_AND_MEAN
+        #endif
+        #include <windows.h>
+    #endif
+
+extern double xllama_decode_us[8]; // patches/0008-decode-phase-timers.patch
+
 namespace xllama {
+
+// Keeps CPU cores from going idle while a reply is written. Every token hands
+// one submission to the GPU and waits for it; with sleeping cores that round
+// trip measured 0.4 ms longer on the One X (GPU loop test, 2026-12-22).
+// Lowest priority: any thread with real work takes the core at once.
+// d3d12-awake.txt = number of threads, 0 = off; read for every reply.
+class AwakeCores {
+  public:
+    explicit AwakeCores(int n) {
+    #ifdef _WIN32
+        for (int i = 0; i < n; ++i) {
+            threads_.emplace_back([this] {
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+                while (!stop_.load(std::memory_order_relaxed))
+                    for (int k = 0; k < 64; ++k)
+                        YieldProcessor();
+            });
+        }
+    #else
+        (void)n;
+    #endif
+    }
+    ~AwakeCores() {
+        stop_.store(true, std::memory_order_relaxed);
+        for (auto& t : threads_)
+            t.join();
+    }
+    AwakeCores(const AwakeCores&) = delete;
+    AwakeCores& operator=(const AwakeCores&) = delete;
+
+  private:
+    std::atomic<bool> stop_{false};
+    std::vector<std::thread> threads_;
+};
 
 static_assert(kGgufNThreadsMax == GGML_MAX_N_THREADS,
               "session_spec.h kGgufNThreadsMax must track the llama.cpp pin");
@@ -73,6 +121,10 @@ llama_context_params make_context_params(int n_ctx, int n_threads, int n_batch, 
     if (n_ubatch > 0)
         cparams.n_ubatch = static_cast<uint32_t>(n_ubatch);
     apply_gguf_gpu_context(gpu_layers, cparams, gguf_gpu_outputs_max(for_embedding, prompt_lookup));
+    cparams.no_perf = false; // the decode loop's timing line
+    // A hybrid cache can drop a rejected guess only from its own snapshots.
+    if (prompt_lookup && !for_embedding && ggml_d3d12_full_graph())
+        cparams.n_rs_seq = static_cast<uint32_t>(gguf_spec_k());
     if (for_embedding) {
         // Non-causal embedding graphs cannot split a sequence into physical
         // micro-batches (llama.cpp asserts instead of failing).
@@ -478,7 +530,10 @@ class LlamaSession final : public Session {
                              m_kv_tokens.size(), tokens.size());
                     log_output(pb);
                 }
-                llama_memory_clear(mem, true);
+                // Only forget the cells: writing zeros over a 128k-token cache
+                // took 1 s before every new conversation, and an empty cell is
+                // never read (a new recurrent state starts from rs_z).
+                llama_memory_clear(mem, false);
                 kv_keep = 0;
                 drop_prefix_snapshot(); // no attention cells left to restore onto
                 break;
@@ -602,7 +657,7 @@ class LlamaSession final : public Session {
                                 resume_from = ckpt_n;
                         }
                         if (resume_from == 0) {
-                            llama_memory_clear(mem, true);
+                            llama_memory_clear(mem, false);
                             drop_prefix_snapshot();
                         }
                         m_kv_tokens.resize(resume_from);
@@ -729,7 +784,10 @@ class LlamaSession final : public Session {
             wd.prefill_done(n_prefilled, res.t_p_eval_ms);
         }
         if (m_gpu_layers > 0 && ggml_d3d12_take_stats(&gpu_phase))
+        {
             res.d3d12_prefill = D3d12PhaseTotals{gpu_phase.dispatches, gpu_phase.submissions};
+            log_output(format_d3d12_phase("prefill", gpu_phase));
+        }
         res.n_p_eval = n_prefilled;
         res.n_prompt = static_cast<int>(tokens.size());
 
@@ -803,6 +861,17 @@ class LlamaSession final : public Session {
         DecodeLoopParams dlp;
         dlp.ctx = ctx;
         dlp.sampler = sampler_chain;
+        dlp.sample_keep = sampler_keep(m_sampler_cfg);
+        // Thinking off with an empty block in the prompt (LFM3): the model still likes to
+        // close the block once more after a short answer and then repeats the answer.
+        static constexpr std::string_view kEmptyThink = "<think></think>", kCloseThink = "</think>";
+        if (gp.prompt.size() >= kEmptyThink.size() &&
+            std::string_view(gp.prompt).substr(gp.prompt.size() - kEmptyThink.size()) == kEmptyThink) {
+            llama_token id = 0;
+            if (llama_tokenize(vocab, kCloseThink.data(), static_cast<int32_t>(kCloseThink.size()), &id,
+                               1, false, true) == 1)
+                dlp.banned = id;
+        }
         dlp.vocab = vocab;
         dlp.n_predict = n_predict_eff;
         dlp.stop_sequences = &gp.stop_sequences;
@@ -814,6 +883,33 @@ class LlamaSession final : public Session {
         dlp.decode_start = t_decode0;
         // W2: seed + live history is m_kv_tokens (prefill already recorded above).
         dlp.prompt_lookup = m_prompt_lookup;
+        dlp.spec_k = gguf_spec_k();
+        dlp.spec_n_gram = gguf_spec_ngram();
+        if (m_prompt_lookup && ggml_d3d12_full_graph() && read_local_int("gguf-chain.txt", 1) != 0) {
+            // One table at a time (one generation at a time holds the session),
+            // for the vocabulary it was made with: guess-table-<tokens>.bin,
+            // else guess-table.bin.
+            static GuessTable table;
+            static std::uint32_t table_for = 0;
+            static bool loaded = false;
+            const auto n_vocab = static_cast<std::uint32_t>(llama_vocab_n_tokens(vocab));
+            if (table_for != n_vocab) {
+                table_for = n_vocab;
+                const std::string own = "guess-table-" + std::to_string(n_vocab) + ".bin";
+                loaded = table.load(resolve_local_path(own.c_str()), n_vocab) ||
+                         table.load(resolve_local_path("guess-table.bin"), n_vocab);
+                log_output("[xllama] guess table for " + std::to_string(n_vocab) +
+                           " tokens: " + (loaded ? "loaded" : "none") + "\n");
+            }
+            dlp.chain = true;
+            dlp.index_lookup = n_vocab == 128000 && dlp.spec_n_gram == 3 &&
+                               read_local_int("gguf-index.txt", 1) != 0;
+            dlp.guesses = loaded ? &table : nullptr;
+            dlp.guess_min_percent = read_local_int("gguf-guess-min.txt", 0);
+            dlp.guess_len = std::clamp(read_local_int("gguf-guess-len.txt", 1), 1, 3);
+            dlp.guess_next_percent = read_local_int("gguf-guess-next.txt", 40);
+            dlp.guess_pad = read_local_int("gguf-guess-pad.txt", 1) != 0;
+        }
         dlp.token_history = &m_kv_tokens;
         dlp.watchdog = &wd;
         // #680: the reasoning budget, armed inside the block when the prompt
@@ -828,9 +924,58 @@ class LlamaSession final : public Session {
             dlp.reasoning_close = &reasoning_close;
         }
         wd.enter_decode(n_predict_eff);
-        DecodeLoopResult dlr = decode_loop(dlp, res.output_text);
+        const llama_perf_context_data perf0 = llama_perf_context(ctx);
+        const auto t_loop = std::chrono::steady_clock::now();
+        double decode_us0[8];
+        std::copy(xllama_decode_us, xllama_decode_us + 8, decode_us0);
+        std::optional<AwakeCores> awake;
+        if (m_gpu_layers > 0)
+            awake.emplace(std::clamp(read_local_int("d3d12-awake.txt", 4), 0, 6));
+        DecodeLoopResult dlr = [&] {
+            // d3d12-lazy-logits.txt = 0 copies every row, as before.
+            const LazyLogitsScope lazy(m_gpu_layers > 0 &&
+                                       read_local_int("d3d12-lazy-logits.txt", 1) != 0);
+            return decode_loop(dlp, res.output_text);
+        }();
+        awake.reset();
+        {
+            const llama_perf_context_data perf1 = llama_perf_context(ctx);
+            char line[200];
+            snprintf(line, sizeof(line),
+                     "[xllama] decode loop: wall=%.1fms llama_decode=%.1fms (%d) reused=%d\n",
+                     std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() -
+                                                               t_loop)
+                         .count(),
+                     perf1.t_eval_ms - perf0.t_eval_ms, perf1.n_eval - perf0.n_eval,
+                     perf1.n_reused - perf0.n_reused);
+            log_output(line);
+            std::string split = "[xllama] decode us per pass:";
+            static const char* const kStep[8] = {"batch", "slots", "outputs", "apply",
+                                                 "graph", "inputs", "compute", "results"};
+            for (int i = 0; i < 8; ++i) {
+                snprintf(line, sizeof(line), " %s=%.0f", kStep[i],
+                         (xllama_decode_us[i] - decode_us0[i]) /
+                             std::max(1, dlr.n_passes > 0 ? dlr.n_passes : dlr.n_generated));
+                split += line;
+            }
+            log_output(split + "\n");
+            if (dlr.n_passes > 0) {
+                snprintf(line, sizeof(line),
+                         "[xllama] chain: tokens=%d passes=%d guessed=%d right=%d sample=%.1fms "
+                         "emit=%.1fms decode=%.1fms\n",
+                         dlr.n_generated, dlr.n_passes, dlr.n_drafted, dlr.n_accepted,
+                         dlr.sample_ms, dlr.emit_ms, dlr.decode_ms);
+                log_output(line);
+            }
+        }
         if (m_gpu_layers > 0 && ggml_d3d12_take_stats(&gpu_phase))
+        {
             res.d3d12_decode = D3d12PhaseTotals{gpu_phase.dispatches, gpu_phase.submissions};
+            log_output(format_d3d12_phase("decode", gpu_phase));
+            if (const std::string per = format_d3d12_dispatch_profile("decode", gpu_phase.dispatch);
+                !per.empty())
+                log_output(per);
+        }
         const int n_generated = dlr.n_generated;
 
         res.t_eval_ms =
@@ -1487,7 +1632,7 @@ std::optional<LlamaLoadPlan> plan_llama_load(const SessionParams& sp, std::strin
                    " capped at the model's trained context " + std::to_string(plan.n_ctx) + "\n");
     plan.chat_cparams =
         make_context_params(plan.n_ctx, plan.n_threads, sp.n_batch, sp.n_ubatch, plan.gpu_layers,
-                            sp.kv_q8, sp.prompt_lookup, /*for_embedding=*/false);
+                            sp.kv_q8, gguf_prompt_lookup(sp.prompt_lookup), /*for_embedding=*/false);
     return plan;
 }
 
@@ -1569,7 +1714,7 @@ std::unique_ptr<Session> create_llama(const SessionParams& sp, std::string* err)
     log_output("[xllama] Session: GGUF model loaded via llama.cpp (persistent)\n");
     return std::make_unique<LlamaSession>(LlamaModelPtr(raw_model), std::move(adapter),
                                           sp.lora_scale, n_ctx, n_threads, sp.n_batch, sp.n_ubatch,
-                                          sp.kv_q8, sp.prompt_lookup, sp.prefix_snapshots,
+                                          sp.kv_q8, gguf_prompt_lookup(sp.prompt_lookup), sp.prefix_snapshots,
                                           gpu_layers, abs_path, mparams);
 }
 } // namespace detail

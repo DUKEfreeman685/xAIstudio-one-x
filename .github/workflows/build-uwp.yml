@@ -2,7 +2,7 @@ name: build-uwp
 
 on:
   push:
-    branches: [main]
+    branches: [main, "onex-*"]
     paths-ignore:
       - 'docs/**'
       - 'README.md'
@@ -24,6 +24,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake --build build-sm51/test --config Release
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          ./build-sm51/test/Release/onex-kernels.exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           ./build-sm51/test/Release/sm51-parity.exe
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - uses: actions/upload-artifact@v7
@@ -31,6 +33,13 @@ jobs:
           name: sm51-shaders
           path: build-sm51/sm51/*.h
           if-no-files-found: error
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: onex-kernels
+          path: |
+            build-sm51/sm51/*.cso
+            build-sm51/sm51/*.asm
 
   build:
     needs: shaders

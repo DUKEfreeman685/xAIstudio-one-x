@@ -1,0 +1,16 @@
+xllama runs one sequence per context. Every llama_kv_cells object holds one std::set per
+possible sequence, and prepare() builds, moves and frees two of them per decode call; with
+MSVC each std::set allocates a node, so 256 of them cost ~240 us per token on the Xbox CPU.
+
+diff --git a/src/llama-cparams.h b/src/llama-cparams.h
+--- a/src/llama-cparams.h
++++ b/src/llama-cparams.h
+@@ -5,7 +5,7 @@
+ #include <cstdint>
+ #include <vector>
+ 
+-#define LLAMA_MAX_SEQ 256
++#define LLAMA_MAX_SEQ 8
+ 
+ struct llama_cparams {
+     uint32_t n_ctx;           // context size used during inference
