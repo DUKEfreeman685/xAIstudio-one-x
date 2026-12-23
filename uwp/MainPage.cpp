@@ -267,6 +267,12 @@ void MainPageController::BuildUI() {
     m_cancelButton.IsEnabled(false);
     m_cancelButton.MinWidth(120);
 
+    #ifndef XLLAMA_STORE_SKU
+    m_playButton = Button();
+    m_playButton.Content(box_value(L"Play"));
+    m_playButton.Margin(ThicknessHelper::FromLengths(0,0,10,0));
+    btnPanel.Children().Append(m_playButton);
+    #endif
     btnPanel.Children().Append(m_settingsButton);
     btnPanel.Children().Append(m_newChatButton);
     btnPanel.Children().Append(m_historyButton);
@@ -287,12 +293,82 @@ void MainPageController::BuildUI() {
     // Dark theme fallback on desktop (Xbox inherits from Application)
     m_root.RequestedTheme(ElementTheme::Dark);
     #ifndef XLLAMA_STORE_SKU
+    m_padChat = outerGrid;
+    m_promptInput.MinHeight(64);
+    m_promptInput.MaxHeight(100);
+    m_promptInput.PlaceholderText(L"Y  Type    X  Send    B  Stop    View  Studio    Menu  Settings");
+    m_runButton.Content(icon_label(0xE724, L"Send"));
     BuildStudioUI();
     #endif
 }
 
 
 #ifndef XLLAMA_STORE_SKU
+void MainPageController::OpenConsoleChat() {
+    m_playing = false;
+    m_padActive = true;
+    WakeStudioScreen();
+    m_root.Content(m_padChat);
+    m_promptInput.Focus(FocusState::Programmatic);
+}
+
+void MainPageController::ShowSignalRun() {
+    using winrt::Windows::UI::Xaml::Media::SolidColorBrush;
+    m_playing = true;
+    StackPanel board;
+    board.HorizontalAlignment(HorizontalAlignment::Center);
+    board.VerticalAlignment(VerticalAlignment::Center);
+    const auto mint = SolidColorBrush({255, 109, 238, 194});
+    const auto snow = SolidColorBrush({255, 226, 236, 246});
+    const auto gold = SolidColorBrush({255, 255, 201, 100});
+    auto label = [&](std::wstring const& text, double size, SolidColorBrush const& color) {
+        TextBlock t;
+        t.Text(text);
+        t.Foreground(color);
+        t.FontSize(size);
+        t.HorizontalAlignment(HorizontalAlignment::Center);
+        t.Margin(ThicknessHelper::FromLengths(0, 2, 0, 3));
+        board.Children().Append(t);
+    };
+    label(L"S I G N A L   R U N", 25, mint);
+    label(L"Collect both relays, then reach home. Each move costs one energy.", 17, snow);
+    const auto& g = m_signal;
+    label(g.won() ? L"Transmission sent!   ·   Y to replay" :
+          g.ended() ? L"Battery depleted   ·   Y to retry" :
+          L"Energy  " + std::to_wstring(g.power) + L"     /     Relays  " +
+          std::to_wstring((g.mask&1)+((g.mask>>1)&1)) + L" of 2", 20, gold);
+    for (int y=0;y<5;++y) {
+        StackPanel row;
+        row.Orientation(Orientation::Horizontal);
+        row.HorizontalAlignment(HorizontalAlignment::Center);
+        for (int x=0;x<5;++x) {
+            int i=y*5+x;
+            char c=g.cell(i);
+            Border tile;
+            tile.Width(54); tile.Height(49);
+            tile.Margin(ThicknessHelper::FromLengths(2,2,2,2));
+            tile.Background(i==g.pos ? mint : c=='#' ? SolidColorBrush({255, 75, 86, 105}) :
+                                                      SolidColorBrush({255, 20, 39, 54}));
+            TextBlock t;
+            t.FontSize(22);
+            t.FontWeight(FontWeights::SemiBold());
+            t.HorizontalAlignment(HorizontalAlignment::Center);
+            t.VerticalAlignment(VerticalAlignment::Center);
+            t.Foreground(i==g.pos ? SolidColorBrush({255, 5, 28, 39}) : c=='R' ? gold : snow);
+            t.Text(i==g.pos ? L"@" : c=='#' ? L"×" : c=='+' ? L"+8" :
+                   c=='H' ? L"H" : c=='R' ? L"R" : L"·");
+            tile.Child(t);
+            row.Children().Append(tile);
+        }
+        board.Children().Append(row);
+    }
+    label(L"@  You      R  Relay      +8  Battery      H  Home      ×  Rock", 16, snow);
+    label(L"D-pad  Move      X  Ask AI in chat      Y  Reset      B  Chat", 17, mint);
+    m_root.Content(board);
+    if (g.pos == 0 && g.power == 10) log_output("[xllama] Signal Run board ready\n");
+    m_root.Focus(FocusState::Programmatic);
+}
+
 void MainPageController::BuildStudioUI() {
     using winrt::Windows::UI::Xaml::Media::SolidColorBrush;
     const auto green = SolidColorBrush({255, 112, 200, 75});
@@ -334,7 +410,7 @@ void MainPageController::BuildStudioUI() {
     m_studioUrl = line(L"", 46, white);
     m_studioUrl.FontWeight(FontWeights::SemiLight());
     content.Children().Append(m_studioUrl);
-    m_studioInstruction = line(L"Open in your browser", 16, muted);
+    m_studioInstruction = line(L"A  Chat on Xbox     ·     Menu  Settings     ·     Or open in your browser", 16, muted);
     m_studioInstruction.Margin(ThicknessHelper::FromLengths(0, 12, 0, 0));
     content.Children().Append(m_studioInstruction);
 
@@ -481,7 +557,11 @@ winrt::fire_and_forget MainPageController::PrepareStudioModels() {
         m_model_filename = kStudioDefaultChat;
         LoadModelName();
         m_model_ready.store(true);
-        m_root.Focus(FocusState::Programmatic);
+        m_runButton.IsEnabled(true);
+        SetStatus(L"Ready   ·   LB  Signal Run   ·   View  Studio");
+        OpenConsoleChat();
+        log_output("[xllama] controller chat ready, Signal Run enabled\n");
+        if (::xllama::read_local_text("signal-start.txt") == "1") ShowSignalRun();
     } else {
         m_studioRetry.Focus(FocusState::Programmatic);
     }
@@ -560,7 +640,9 @@ void MainPageController::Init() {
             e.Handled(true); // suppress the shell exit even if the page is gone
             if (auto s = self.lock()) {
                 #ifndef XLLAMA_STORE_SKU
-                s->WakeStudioScreen();
+                if (s->m_playing) s->OpenConsoleChat();
+                else if (s->m_padActive) s->OnCancelClick(nullptr, RoutedEventArgs{});
+                else s->WakeStudioScreen();
                 #else
                 s->OnCancelClick(nullptr, RoutedEventArgs{});
                 #endif
@@ -577,8 +659,54 @@ void MainPageController::Init() {
             #ifndef XLLAMA_STORE_SKU
             const bool wasBlank = s->m_studioBlank;
             s->WakeStudioScreen();
-            if (!wasBlank && e.Key() == VK::GamepadMenu)
+            if (s->m_playing) {
+                auto& game = s->m_signal;
+                switch (e.Key()) {
+                case VK::GamepadDPadLeft: case VK::Left: game.move(-1,0); break;
+                case VK::GamepadDPadRight: case VK::Right: game.move(1,0); break;
+                case VK::GamepadDPadUp: case VK::Up: game.move(0,-1); break;
+                case VK::GamepadDPadDown: case VK::Down: game.move(0,1); break;
+                case VK::GamepadY: game = SignalRun{}; break;
+                case VK::GamepadX:
+                    if (!game.ended() && !s->m_is_running.load()) {
+                        s->OpenConsoleChat();
+                        s->StartInference(game.report());
+                    }
+                    e.Handled(true);
+                    return;
+                case VK::GamepadLeftShoulder:
+                    s->OpenConsoleChat();
+                    e.Handled(true);
+                    return;
+                default: return;
+                }
+                s->ShowSignalRun();
+            } else if (s->m_padActive) {
+                if (e.Key() == VK::GamepadLeftShoulder) {
+                    s->ShowSignalRun();
+                } else if (e.Key() == VK::GamepadView) {
+                    s->m_padActive = false;
+                    s->m_root.Content(s->m_studioScreen);
+                    s->m_root.Focus(FocusState::Programmatic);
+                } else if (e.Key() == VK::GamepadMenu) {
+                    s->ShowSettings();
+                } else if (e.Key() == VK::GamepadY) {
+                    s->m_promptInput.Focus(FocusState::Programmatic);
+                } else if (e.Key() == VK::GamepadX) {
+                    if (s->m_runButton.IsEnabled() && !s->m_is_running.load()) {
+                        auto prompt = s->m_promptInput.Text();
+                        if (!prompt.empty()) {
+                            s->m_promptInput.Text(L"");
+                            s->StartInference(std::wstring(prompt.c_str()));
+                        }
+                    }
+                } else return; // XAML handles directional navigation and A.
+            } else if (s->m_studioPrepared &&
+                       (e.Key() == VK::GamepadA || e.Key() == VK::GamepadView)) {
+                s->OpenConsoleChat();
+            } else if (!wasBlank && e.Key() == VK::GamepadMenu) {
                 s->ShowSettings();
+            }
             e.Handled(true);
             return;
             #endif
@@ -618,6 +746,9 @@ void MainPageController::Init() {
         });
 
     #ifndef XLLAMA_STORE_SKU
+    m_playButton.Click([self](IInspectable const&, RoutedEventArgs const&) {
+        if (auto s = self.lock()) s->ShowSignalRun();
+    });
     m_studioOptions.Click([self](IInspectable const&, RoutedEventArgs const&) {
         if (auto s = self.lock())
             s->ShowSettings();

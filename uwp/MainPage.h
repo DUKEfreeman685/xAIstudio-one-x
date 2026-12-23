@@ -5,6 +5,7 @@
 
 #ifdef XLLAMA_UWP
 
+    #include "signal-run.h"
     #include "chat-history.h"
     #include "inference-bridge.h"
     #include "model-downloader.h"
@@ -71,6 +72,13 @@ class MainPageController : public std::enable_shared_from_this<MainPageControlle
     void BuildUI();
     #ifndef XLLAMA_STORE_SKU
     void BuildStudioUI();
+    winrt::Windows::UI::Xaml::Controls::Grid m_padChat{nullptr};
+    bool m_padActive = false;
+    bool m_playing = false;
+    SignalRun m_signal;
+    winrt::Windows::UI::Xaml::Controls::Button m_playButton{nullptr};
+    void ShowSignalRun();
+    void OpenConsoleChat();
     winrt::fire_and_forget PrepareStudioModels();
     void RefreshStudioStatus();
     void WakeStudioScreen();

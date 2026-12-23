@@ -24,7 +24,7 @@
     PhonePublisherId="00000000-0000-0000-0000-000000000000" />
 
   <Properties>
-    <DisplayName>xAI Studio</DisplayName>
+    <DisplayName>xAI Studio - Signal Run</DisplayName>
     <PublisherDisplayName>ChristopheCONIGLIO</PublisherDisplayName>
     <Logo>Assets\StoreLogo.png</Logo>
   </Properties>
@@ -49,12 +49,12 @@
          whose wWinMain calls CoreApplication::Run(winrt::make<App>()). -->
     <Application Id="xllama" Executable="xllama.exe" EntryPoint="xllama.App">
       <uap:VisualElements
-        DisplayName="xAI Studio"
-        Description="Local AI studio for Xbox Series X and Series S"
+        DisplayName="xAI Studio - Signal Run"
+        Description="Local AI chat and a rover puzzle for Xbox One X"
         BackgroundColor="#000000"
         Square150x150Logo="Assets\Square150x150Logo.png"
         Square44x44Logo="Assets\Square44x44Logo.png">
-        <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" ShortName="xAI Studio" />
+        <uap:DefaultTile Wide310x150Logo="Assets\Wide310x150Logo.png" ShortName="xAI Studio - Signal Run" />
         <uap:SplashScreen Image="Assets\SplashScreen.png" BackgroundColor="#000000" />
         <uap:InitialRotationPreference>
           <uap:Rotation Preference="landscape" />

@@ -282,6 +282,8 @@ struct Session {
     // for example a GPU backend that disabled itself after a failed
     // submission. The session then refuses every request, and whoever owns it
     // must load again instead of reusing it (session_spec.h: reusable_load).
+    virtual bool grow_context(int) { return false; }
+
     virtual bool usable() const {
         return true;
     }
