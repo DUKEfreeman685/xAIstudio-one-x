@@ -132,6 +132,10 @@ Write-Host "Using MSBuild: $MsBuild"
 # bundled app-locally.
 # ---------------------------------------------------------------------------
 $UwpDir = Join-Path $RepoRoot "uwp"
+# Compiles the speech kernels of LocalState\gpu on the console (gpu_program.cpp).
+$D3dCompiler = Get-ChildItem -Path "${env:ProgramFiles(x86)}\Windows Kits\10\Redist\D3D\x64\d3dcompiler_47.dll" -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($D3dCompiler) { Copy-Item $D3dCompiler.FullName $UwpDir -Force; Write-Host "  Copied d3dcompiler_47.dll" } else { throw "d3dcompiler_47.dll not found in the Windows SDK" }
+
 $CrtDlls = @("MSVCP140.dll", "MSVCP140_1.dll", "VCRUNTIME140.dll", "VCRUNTIME140_1.dll")
 $CrtRedistDir = Get-ChildItem `
     -Path "${env:ProgramFiles}\Microsoft Visual Studio\2022\*\VC\Redist\MSVC\*\x64\Microsoft.VC143.CRT" `
