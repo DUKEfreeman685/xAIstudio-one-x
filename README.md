@@ -1,3 +1,11 @@
+> [!IMPORTANT]
+> ## Xbox One X version
+> This is an unofficial, experimental fork of [xAI Studio](https://github.com/ChristopheCONIGLIO/xAIstudio) for the **Xbox One X in Developer Mode**. Language models run on the console's GPU.
+>
+> **[Download the Xbox One X build (1.0.0.16600)](https://github.com/DUKEfreeman685/xAIstudio-one-x/releases/tag/v1.0.0.16600)** · install steps, measured speeds and limitations are on that page.
+>
+> Tested on one Xbox One X. Everything below is the original project's README: its download links and "Tested on Series X" refer to the original app, not to this build.
+
 <div align="center">
 
 <img src="uwp/studio/favicon.svg" alt="" width="90">
