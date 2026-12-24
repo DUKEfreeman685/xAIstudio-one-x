@@ -30,6 +30,7 @@
 #endif
 // clang-format on
 
+    #include <chrono>
     #include <thread>
     #include <utility>
 
@@ -222,6 +223,42 @@ static void log_resource_probe() {
     }
 }
 
+// The probe above runs before the window has focus, when the answer is always
+// "shared". This one follows the state while the app runs and logs each change,
+// with whether the window is active, so a GPU share below a Game title's shows.
+static void watch_resources() {
+    std::thread([] {
+        try {
+            using HasFn = HRESULT(WINAPI*)(BOOL*);
+            HMODULE m = LoadLibraryExW(L"api-ms-win-gaming-expandedresources-l1-1-0.dll", nullptr,
+                                       LOAD_LIBRARY_SEARCH_SYSTEM32);
+            auto has = m ? reinterpret_cast<HasFn>(GetProcAddress(m, "HasExpandedResources"))
+                         : nullptr;
+            int last = -2;
+            for (;;) {
+                BOOL v = FALSE;
+                const HRESULT hr = has ? has(&v) : E_NOTIMPL;
+                const int now = SUCCEEDED(hr) ? (v ? 1 : 0) : -1;
+                if (now != last) {
+                    const auto gpu = ::xllama::gpu_mem_info();
+                    char b[220];
+                    snprintf(b, sizeof(b),
+                             "[resources] live expanded=%d hr=0x%08lx app_memory_limit_mb=%llu "
+                             "gpu_budget_mb=%zu gpu_current_mb=%zu gpu_query=%d\n",
+                             now, static_cast<unsigned long>(hr),
+                             static_cast<unsigned long long>(::xllama::app_memory_limit_mb()),
+                             gpu.budget_mb, gpu.current_mb, gpu.available ? 1 : 0);
+                    log_write(b);
+                    last = now;
+                }
+                std::this_thread::sleep_for(std::chrono::seconds(3));
+            }
+        } catch (...) {
+            log_write("[resources] watch threw\n");
+        }
+    }).detach();
+}
+
 // ---------------------------------------------------------------------------
 // Is the audio-capture API surface even here? (Phase 16 WS-F, card H16.6)
 //
@@ -343,6 +380,7 @@ void App::OnLaunched(LaunchActivatedEventArgs const&) {
         log_microphone_probe();
         log_storage_probe();
         log_resource_probe();
+        watch_resources();
         // GraphicsCapture runtime-presence probe — writes [gcprobe] line.
         // See include/xllama/capture_probe.h and docs/uwp-constraints.md §10b.1.
         ::xllama::probe_graphics_capture();
