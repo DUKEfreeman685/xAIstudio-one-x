@@ -321,7 +321,7 @@ void handle_gpu(StreamSocket const& socket, const HttpRequest& req) {
         for (int v; line >> v && numbers.size() < 8;)
             numbers.push_back(v);
         r = ::xllama::gpuprog::run(name, eol == std::string::npos ? std::string() : req.body.substr(eol + 1),
-                                   numbers, profile != 0);
+                                   numbers, profile);
     }
     if (!r.error.empty())
         write_response(socket, "500 Internal Server Error", openai_error_json(r.error));
