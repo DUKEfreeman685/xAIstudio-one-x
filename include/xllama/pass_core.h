@@ -1,0 +1,110 @@
+// SPDX-License-Identifier: MIT
+// Which CPU core hands passes to the GPU, and a way to keep that thread on one.
+// The work around a pass takes 1.4 to 3 times longer in some replies on the One X.
+#pragma once
+
+#include "xllama/local_knob.h"
+
+#include <cstdio>
+#include <string>
+#include <vector>
+
+#if defined(_WIN32) && defined(XLLAMA_UWP)
+    #ifndef NOMINMAX
+        #define NOMINMAX
+    #endif
+    #ifndef WIN32_LEAN_AND_MEAN
+        #define WIN32_LEAN_AND_MEAN
+    #endif
+    #include <windows.h>
+#endif
+
+namespace xllama {
+
+struct PassCores {
+    static inline int count[16] = {}; // passes handed over from each core
+    static inline int moves = 0;      // times the core changed between passes
+    static inline int last = -1;
+    static void note() {
+#if defined(_WIN32) && defined(XLLAMA_UWP)
+        const int c = static_cast<int>(GetCurrentProcessorNumber()) & 15;
+        ++count[c];
+        moves += last >= 0 && last != c;
+        last = c;
+#endif
+    }
+};
+
+// For one reply, on the calling thread; both read for every reply.
+// d3d12-core.txt = n: only the n-th core this app may use, -1 = any (default).
+// d3d12-core-prio.txt = 0..2: thread priority normal (default), above, highest.
+class PassCoreScope {
+  public:
+    PassCoreScope() {
+#if defined(_WIN32) && defined(XLLAMA_UWP)
+        for (int& c : PassCores::count)
+            c = 0;
+        PassCores::moves = 0;
+        PassCores::last = -1;
+        want_ = read_local_int("d3d12-core.txt", -1);
+        prio_ = read_local_int("d3d12-core-prio.txt", 0);
+        ULONG bytes = 0;
+        GetSystemCpuSetInformation(nullptr, 0, &bytes, GetCurrentProcess(), 0);
+        std::vector<unsigned char> info(bytes);
+        std::vector<ULONG> ids;
+        if (bytes && GetSystemCpuSetInformation(
+                         reinterpret_cast<PSYSTEM_CPU_SET_INFORMATION>(info.data()), bytes, &bytes,
+                         GetCurrentProcess(), 0)) {
+            for (ULONG at = 0; at < bytes;) {
+                const auto* s = reinterpret_cast<const SYSTEM_CPU_SET_INFORMATION*>(&info[at]);
+                if (!s->Size)
+                    break;
+                if (s->Type == CpuSetInformation) {
+                    char line[80];
+                    std::snprintf(line, sizeof(line), " %d(cache %d%s%s)",
+                                  s->CpuSet.LogicalProcessorIndex, s->CpuSet.LastLevelCacheIndex,
+                                  s->CpuSet.Parked ? " parked" : "",
+                                  s->CpuSet.Allocated && !s->CpuSet.AllocatedToTargetProcess
+                                      ? " other" : "");
+                    sets_ += line;
+                    if (!s->CpuSet.Allocated || s->CpuSet.AllocatedToTargetProcess)
+                        ids.push_back(s->CpuSet.Id);
+                }
+                at += s->Size;
+            }
+        }
+        if (want_ >= 0 && want_ < static_cast<int>(ids.size()))
+            pinned_ = SetThreadSelectedCpuSets(GetCurrentThread(), &ids[want_], 1) != 0;
+        if (prio_ > 0)
+            SetThreadPriority(GetCurrentThread(), prio_ > 1 ? THREAD_PRIORITY_HIGHEST
+                                                            : THREAD_PRIORITY_ABOVE_NORMAL);
+#endif
+    }
+    ~PassCoreScope() {
+#if defined(_WIN32) && defined(XLLAMA_UWP)
+        if (pinned_)
+            SetThreadSelectedCpuSets(GetCurrentThread(), nullptr, 0);
+        if (prio_ > 0)
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_NORMAL);
+#endif
+    }
+    PassCoreScope(const PassCoreScope&) = delete;
+    PassCoreScope& operator=(const PassCoreScope&) = delete;
+
+    std::string line() const {
+        std::string s = "[xllama] pass cores: want=" + std::to_string(want_) +
+                        " pinned=" + std::to_string(pinned_) + " prio=" + std::to_string(prio_) +
+                        " moves=" + std::to_string(PassCores::moves) + " passes";
+        for (int i = 0; i < 16; ++i)
+            if (PassCores::count[i])
+                s += " c" + std::to_string(i) + "=" + std::to_string(PassCores::count[i]);
+        return s + " | sets" + sets_ + "\n";
+    }
+
+  private:
+    int want_ = -1, prio_ = 0;
+    bool pinned_ = false;
+    std::string sets_;
+};
+
+} // namespace xllama

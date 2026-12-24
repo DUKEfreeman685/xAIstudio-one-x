@@ -5,7 +5,8 @@
 // variant compiles this file to nothing.
 #ifdef XLLAMA_USE_LLAMA
 
-    #include "xllama/ggml_d3d12.h"
+    #include "xllama/pass_core.h"
+#include "xllama/ggml_d3d12.h"
     #include "ggml_transfer.h"
     #include "xllama/d3d12_quant_cache.h"
 
@@ -2690,6 +2691,7 @@ bool submit_ops(Gpu& g, const std::vector<Op>& ops, std::uint64_t uid) {
             ts_ok = t[1] > t[0];
             // Where the time around the GPU's own work goes: GetClockCalibration
             // pairs the GPU clock with QPC, which steady_clock counts in ns.
+            PassCores::note();
             if (ts_ok && again) {
                 static double call = 0.0, start = 0.0, end = 0.0;
                 static int n = 0;
