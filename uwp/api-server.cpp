@@ -1439,7 +1439,7 @@ std::string handle_chat_locked(const ::xllama::ApiRequestFields& fields, const s
         // Keep the compressed 128k session warm across short voice and
         // full text requests. Still apply the client's smaller policy limit.
         const int cache_mode = ::xllama::read_local_int("onex-warm.txt", 2);
-        const bool warm_kv = model == "lfm25-1.2b-instruct" && sp.kv_q8 &&
+        const bool warm_kv = (model == "lfm25-1.2b-instruct" || model == "lfm3-1.7b") && sp.kv_q8 &&
                              cache_mode != 0;
         const bool grow = warm_kv && cache_mode == 2;
         if (grow && context) {

@@ -58,6 +58,10 @@ ONEX["fattn_v4"] = ("onex_fattn_v4.hlsl", [])
 ONEX["set_rows_q8"] = ("onex_set_rows_q8.hlsl", [])
 ONEX["fattn_q8"] = ("onex_fattn.hlsl", ["KV8=1"])
 ONEX["fattn_q8_128"] = ("onex_fattn.hlsl", ["KV8=1","HD=128"])
+ONEX["fattn_split"] = ("onex_fattn_split.hlsl", ["RELAXED=1"])
+# Output layer for 2 to 8 columns: two halves of 4 (2) rows per group, few registers
+ONEX["mm_q6_k_r8c4"] = ("onex_mm_q6_k_lean.hlsl", ["ROWS=4", "COLS=4"])
+ONEX["mm_q6_k_r4c2"] = ("onex_mm_q6_k_lean.hlsl", ["ROWS=2", "COLS=2"])
 
 ONEX |= {n: (f"onex_{n}.hlsl", ["RELAXED=1"]) for n in ("prompt_sum", "prompt_mm")}
 

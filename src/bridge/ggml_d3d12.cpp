@@ -957,6 +957,7 @@ void run_d3d12_selftest(std::vector<D3d12SelftestRow>* out) {
         #include "onex_set_rows_v4.h"
         #include "onex_fattn_q8.h"
         #include "onex_fattn_q8_128.h"
+        #include "onex_fattn_split.h"
         #include "onex_set_rows_q8.h"
         #include "onex_fattn_128.h"
         #include "onex_rms_norm.h"
@@ -1098,7 +1099,7 @@ struct Gpu : d3d12c::CommandContext {
     } next;
     bool ahead = false;
     std::uint64_t last_uid = 0;
-    ComPtr<ID3D12PipelineState> pso_v4, pso_write4, pso_k8, pso_k8_128, pso_write8, pso_fattn, pso_fattn_128, pso_set_rows, pso_copy, pso_conv;
+    ComPtr<ID3D12PipelineState> pso_v4, pso_write4, pso_k8, pso_k8_128, pso_k8_split, pso_write8, pso_fattn, pso_fattn_128, pso_set_rows, pso_copy, pso_conv;
     ComPtr<ID3D12QueryHeap> ts;
     ComPtr<ID3D12Resource> ts_rb;
     // #421 per-dispatch timing (d3d12-dispatch-timing.txt): one timestamp
@@ -1339,6 +1340,9 @@ void init_onex_pipelines(Gpu& g) {
         ComPtr<ID3D12PipelineState>* dst[] = {&g.pso_v4, &g.pso_write4, &g.pso_k8, &g.pso_k8_128, &g.pso_write8};
         for (int i = 0; i < 5; ++i)
             onex_pipeline(g, kernels[i].name, kernels[i].code, kernels[i].size, *dst[i]);
+        const Blob split = ONEX_BLOB("fattn_split", kOnex_fattn_split);
+        if (read_local_int("d3d12-attn-split.txt", 1) != 0)
+            onex_pipeline(g, split.name, split.code, split.size, g.pso_k8_split);
     }
     const int fast = read_local_int("onex-pack.txt", 0);
     if (g.attn && (fast == 1 || fast == 3 || fast == 4)) {
@@ -2302,7 +2306,12 @@ void record_graph_op(Gpu& g, ID3D12GraphicsCommandList* cl, const ggml_tensor* n
                                m ? u(m->nb[1]) : 0u, m ? 1u : 0u, 0u, u(node->nb[2] / 4),
                                u(node->nb[1] / 4), 0u};
         std::memcpy(&c[12], node->op_params, sizeof(float));
-        if (v->type == GGML_TYPE_Q4_0)
+        // Prompts with 128-wide heads: one group per head and token that reads every key once.
+        const bool split = a->ne[0] == 128 && a->ne[1] >= 32 && b->type == GGML_TYPE_Q8_0 &&
+                           v->type == GGML_TYPE_Q8_0 && g.pso_k8_split.Get();
+        if (split)
+            cl->SetPipelineState(g.pso_k8_split.Get());
+        else if (v->type == GGML_TYPE_Q4_0)
             cl->SetPipelineState(g.pso_v4.Get());
         else if (b->type == GGML_TYPE_Q8_0)
             cl->SetPipelineState((a->ne[0] == 128 ? g.pso_k8_128 : g.pso_k8).Get());
@@ -2314,7 +2323,7 @@ void record_graph_op(Gpu& g, ID3D12GraphicsCommandList* cl, const ggml_tensor* n
         cl->SetComputeRootUnorderedAccessView(4, va(b));
         cl->SetComputeRootUnorderedAccessView(5, va(v));
         cl->SetComputeRootUnorderedAccessView(6, va(m ? m : a));
-        cl->Dispatch(u(a->ne[2]), u(a->ne[1]), u(a->ne[0] / 64)); // 64 elements of a head per group
+        cl->Dispatch(u(a->ne[2]), u(a->ne[1]), split ? 1u : u(a->ne[0] / 64)); // else 64 elements of a head per group
         break;
     }
     default:
