@@ -9,6 +9,7 @@
 #include "xllama/utf8_utils.h"
 #include <d3dcompiler.h>
 #include <onnxruntime_cxx_api.h>
+#include <algorithm>
 #include <array>
 #include <cstdio>
 #include <cstdint>
@@ -413,6 +414,106 @@ struct Engine {
         slot = std::move(p);
         return *slot;
     }
+    // Times |passes| copies of a program: handed over one by one, each waited for,
+    // against all handed over at once with a single wait at the end.
+    Result queued(const std::string& name, const std::vector<int>& params, int passes) {
+        Program& p = program(name);
+        passes = std::clamp(passes, 1, 32);
+        std::vector<ComPtr<ID3D12CommandAllocator>> allocs(passes);
+        std::vector<ComPtr<ID3D12GraphicsCommandList>> lists(passes);
+        D3D12_RESOURCE_BARRIER uav = {};
+        uav.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
+        uav.UAV.pResource = p.scratch;
+        const auto number = [&](int i) { return i < static_cast<int>(params.size()) ? params[i] : 0; };
+        for (int k = 0; k < passes; ++k) {
+            check(c.device->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT,
+                                                   IID_PPV_ARGS(&allocs[k])), "queued allocator");
+            check(c.device->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, allocs[k].Get(),
+                                              nullptr, IID_PPV_ARGS(&lists[k])), "queued list");
+            auto* cl = lists[k].Get();
+            D3D12_RESOURCE_BARRIER b = {};
+            b.Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
+            b.Transition = {p.scratch, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS};
+            cl->ResourceBarrier(1, &b);
+            cl->SetComputeRootSignature(root.Get());
+            cl->SetComputeRootShaderResourceView(1, p.weights->GetGPUVirtualAddress());
+            cl->SetComputeRootUnorderedAccessView(2, p.scratch->GetGPUVirtualAddress());
+            cl->EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * k);
+            for (const Step& t : p.steps) {
+                if (t.loop >= 0)
+                    throw std::runtime_error("queued programs cannot loop");
+                cl->SetPipelineState(t.pso);
+                std::array<int, kConstants> v = t.value;
+                for (int i = 0; i < t.count; ++i)
+                    if (t.source[i])
+                        v[i] = t.source[i] == 1 ? k : number(t.source[i] - 2);
+                if (t.count)
+                    cl->SetComputeRoot32BitConstants(0, t.count, v.data(), 0);
+                cl->Dispatch(t.x, t.y, t.z);
+                cl->ResourceBarrier(1, &uav);
+            }
+            cl->EndQuery(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * k + 1);
+            cl->ResolveQueryData(queries.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 2 * k, 2, stamps.Get(),
+                                 UINT64(16) * k);
+            std::swap(b.Transition.StateBefore, b.Transition.StateAfter);
+            cl->ResourceBarrier(1, &b);
+            check(cl->Close(), "Close queued");
+        }
+        const auto wait = [&] {
+            check(c.queue->Signal(fence.Get(), ++fence_value), "Signal");
+            const auto from = Clock::now();
+            while (fence->GetCompletedValue() < fence_value) {
+                if (ms(from) > 2000.0) {
+                    // Never free lists the GPU may still run.
+                    static auto* const kept = new std::vector<ComPtr<IUnknown>>;
+                    kept->insert(kept->end(), allocs.begin(), allocs.end());
+                    kept->insert(kept->end(), lists.begin(), lists.end());
+                    throw std::runtime_error("queued passes did not finish in 2 s");
+                }
+                YieldProcessor();
+            }
+        };
+        const auto gpu = [&](double& busy, double& gaps) {
+            UINT64 hz = 1;
+            c.queue->GetTimestampFrequency(&hz);
+            void* q = nullptr;
+            check(stamps->Map(0, nullptr, &q), "Map stamps");
+            const auto* s = static_cast<const UINT64*>(q);
+            busy = gaps = 0;
+            for (int k = 0; k < passes; ++k) {
+                busy += 1e3 * double(s[2 * k + 1] - s[2 * k]) / double(hz);
+                if (k)
+                    gaps += 1e3 * double(s[2 * k] - s[2 * k - 1]) / double(hz);
+            }
+            stamps->Unmap(0, nullptr);
+        };
+        double busy[2], gaps[2], wall[2];
+        const auto t0 = Clock::now();
+        for (int k = 0; k < passes; ++k) {
+            ID3D12CommandList* l[] = {lists[k].Get()};
+            c.queue->ExecuteCommandLists(1, l);
+            wait();
+        }
+        wall[0] = ms(t0);
+        gpu(busy[0], gaps[0]);
+        const auto t1 = Clock::now();
+        for (int k = 0; k < passes; ++k) {
+            ID3D12CommandList* l[] = {lists[k].Get()};
+            c.queue->ExecuteCommandLists(1, l);
+        }
+        wait();
+        wall[1] = ms(t1);
+        gpu(busy[1], gaps[1]);
+        char b[320];
+        snprintf(b, sizeof b,
+                 "{\"passes\":%d,\"single_ms\":%.3f,\"single_gpu_ms\":%.3f,\"single_gaps_ms\":%.3f,"
+                 "\"queued_ms\":%.3f,\"queued_gpu_ms\":%.3f,\"queued_gaps_ms\":%.3f}",
+                 passes, wall[0], busy[0], gaps[0], wall[1], busy[1], gaps[1]);
+        Result r;
+        r.info = b;
+        return r;
+    }
     Result run(const std::string& name, const std::string& input, const std::vector<int>& params,
                bool profile) {
         const auto t0 = Clock::now();
@@ -546,12 +647,13 @@ std::string g_voice_key;
 } // namespace
 
 Result run(const std::string& name, const std::string& input, const std::vector<int>& params,
-           bool profile) {
+           int profile) {
     std::lock_guard<std::mutex> lock(g_mu);
     try {
         if (!g_engine)
             g_engine = std::make_unique<Engine>();
-        return g_engine->run(name, input, params, profile);
+        return profile >= 100 ? g_engine->queued(name, params, profile - 100)
+                              : g_engine->run(name, input, params, profile != 0);
     } catch (const std::exception& e) {
         // An open list or a removed device cannot be reused; a bad program can be retried.
         if (g_engine &&

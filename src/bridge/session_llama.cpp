@@ -42,6 +42,7 @@
     #include "sampler_chain.h" // shared sampler chain (#125); needs llama.h
     #include "xllama/llama_raii.h"
     #include "xllama/memory_admission.h"
+    #include "xllama/pass_core.h"
     #include "xllama/session_spec.h"
 
     // llama_get_memory_breakdown: exported by libllama, declared outside
@@ -967,6 +968,9 @@ class LlamaSession final : public Session {
         const auto t_loop = std::chrono::steady_clock::now();
         double decode_us0[8];
         std::copy(xllama_decode_us, xllama_decode_us + 8, decode_us0);
+        std::optional<PassCoreScope> core;
+        if (m_gpu_layers > 0)
+            core.emplace();
         std::optional<AwakeCores> awake;
         if (m_gpu_layers > 0)
             awake.emplace(std::clamp(read_local_int("d3d12-awake.txt", 4), 0, 6));
@@ -977,6 +981,10 @@ class LlamaSession final : public Session {
             return decode_loop(dlp, res.output_text);
         }();
         awake.reset();
+        if (core) {
+            log_output(core->line());
+            core.reset();
+        }
         {
             const llama_perf_context_data perf1 = llama_perf_context(ctx);
             char line[200];

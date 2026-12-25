@@ -19,8 +19,9 @@ struct Result {
     std::string info; // JSON: milliseconds, and per step when profiling
     std::string error;
 };
+// profile: 0 off, 1 per step, 100 + N times N passes handed over singly and all at once.
 Result run(const std::string& name, const std::string& input, const std::vector<int>& params,
-           bool profile);
+           int profile);
 void reset(); // forget programs, weights and compiled kernels
 // Piper's text half on the CPU: symbol ids to the decoder's input (floats).
 Result encode_voice(const std::string& file, const std::vector<long long>& ids, float noise,
